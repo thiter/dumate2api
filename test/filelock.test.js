@@ -42,12 +42,14 @@ test('withLock：fn 抛错也释放（finally 语义）', () => {
   assert.ok(!fs.existsSync(`${t}.lock`));
 });
 
-test('互斥：目标已被持锁时，过期的 deadline 让 acquire 立即超时抛错', () => {
+test('互斥：目标已被**其他进程**持锁时，过期的 deadline 让 acquire 立即超时抛错', () => {
   const t = target('mutex');
-  filelock.acquire(t);
-  try {
-    assert.throws(() => filelock.acquire(t, Date.now() - 1), /filelock: acquire timeout/);
-  } finally { filelock.release(t); }
+  // 用活着的别的 pid 伪装「其他进程持锁」。同进程持锁走的是重入放行分支
+  // （2026-11-23 僵死修复），不会阻塞自己——所以互斥语义必须用跨进程场景测。
+  fs.writeFileSync(`${t}.lock`, JSON.stringify({ pid: process.pid, ts: Date.now() }));
+  // 上面 pid 是自己，需让 stealIfStale 不拆它；用当前时间保证锁新鲜
+  assert.throws(() => filelock.acquire(t, Date.now() - 1), /filelock: acquire timeout/);
+  fs.unlinkSync(`${t}.lock`);
   assert.ok(!fs.existsSync(`${t}.lock`));
 });
 
@@ -68,12 +70,12 @@ test('孤儿锁（锁年龄超限）：即使 pid 还活着也可拆', () => {
 
 test('活跃锁不被误拆：pid 活、锁新鲜时 deadline 内拿到锁前不拆锁', () => {
   const t = target('alive');
-  filelock.acquire(t);
-  try {
-    // 死限压到 50ms 内：期间锁不被拆（stale 判据不满足），acquire 必然超时
-    assert.throws(() => filelock.acquire(t, Date.now() + 50), /timeout/);
-    assert.ok(fs.existsSync(`${t}.lock`), '活跃锁应仍在');
-  } finally { filelock.release(t); }
+  // 同样用伪造的新鲜锁文件模拟「其他进程持锁」（同进程持锁走重入放行）
+  fs.writeFileSync(`${t}.lock`, JSON.stringify({ pid: process.pid, ts: Date.now() }));
+  // 死限压到 50ms 内：期间锁不被拆（stale 判据不满足），acquire 必然超时
+  assert.throws(() => filelock.acquire(t, Date.now() + 50), /timeout/);
+  assert.ok(fs.existsSync(`${t}.lock`), '活跃锁应仍在');
+  fs.unlinkSync(`${t}.lock`);
 });
 
 test('release 幂等：锁不存在时不抛', () => {

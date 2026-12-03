@@ -56,6 +56,17 @@ function enabled() {
 function available() {
   if (!enabled()) return false;
   try {
+    // 快路径：判定前先吸纳磁盘上的运维写盘（管理端 revive/freeze/disable）。
+    // reloadIfChanged 按 mtime 判断,无变更只是一次 statSync,不影响热路径。
+    pool.syncState();
+    if (pool.snapshot().some((a) => a.enabled && !a.cooling)) return true;
+
+    // 兜底：快路径判「全池不可用」时，可能是真冷却，也可能是自锁——
+    // flusher 写盘失败时 noteError 设进内存的冷却态永远落不了盘，磁盘 mtime
+    // 不变，reloadIfChanged 一直跳过，内存僵尸冷却永久保留。磁盘是权威、
+    // 内存是缓存，此时无条件读盘重建：磁盘健康就恢复（打破 503 自锁闭环），
+    // 磁盘真禁用仍返回 false。只在全池不可用时走这条，健康请求零开销。
+    pool.syncState({ force: true });
     return pool.snapshot().some((a) => a.enabled && !a.cooling);
   } catch (e) {
     return false;

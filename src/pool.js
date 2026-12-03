@@ -846,6 +846,17 @@ function createPool(opts = {}) {
     return true;
   }
 
+  /** 无条件按磁盘重建内存状态（忽略 mtime）。
+   *  用于判据的最后兜底：flusher 写盘失败时，noteError 设进内存的冷却态可能
+   *  永远落不了盘，磁盘 mtime 不变，reloadIfChanged 会一直跳过 → 内存僵尸冷却
+   *  永久自锁（available()=false → 入口 503 → 无请求 → 无 noteSuccess → 死循环）。
+   *  load() 内部已保留在途帽、磁盘损坏时安全 return，无需额外防护。 */
+  function reloadForced() {
+    if (!file) return false;
+    load();
+    return true;
+  }
+
   function startFlusher() {
     if (!file || !o.flushMs || timer) return;
     timer = setInterval(() => {
@@ -959,7 +970,7 @@ function createPool(opts = {}) {
     // 选号与查询
     pick, status, snapshot, counts, isHealthy: isHealthyId,
     // 持久化
-    flush, close, reloadIfChanged,
+    flush, close, reloadIfChanged, reloadForced,
     msUntilNext4AM,
   };
 }

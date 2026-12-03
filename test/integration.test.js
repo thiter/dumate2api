@@ -322,6 +322,9 @@ test('qwenwork.send 端到端（假上游）：失败账号进冷却、故障转
       return { status: 200, headers: {}, raw: JSON.stringify({ code: 0, message: 'ok' }) };
     },
     postStream: async () => { throw new Error('本用例不走流式'); },
+    // src/qwenwork/index.js:143 修复判断会调用 chat.hasFunctionTools(payload)；
+    // 真实 chat.js 导出了它，假上游此前漏了导致 send 抛 is not a function。
+    hasFunctionTools: () => 0,
     payloadError: (o) => (o && Number(o.code) >= 400 ? { code: Number(o.code), message: String(o.message || '') } : null),
     envelopeStatus: (raw) => {
       try {

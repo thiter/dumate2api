@@ -17,8 +17,14 @@
 // 可接受）。
 const fs = require('fs');
 
-const STALE_MS = 10000; // 锁文件超过这个年龄视为孤儿
-const WAIT_MS = 10000;  // 抢锁总死限，超时抛错而不是永远等
+// 2026-11-23 僵死根因修复：
+// 临界区全是同步写盘（毫秒级），10s 死限过长——三个网关进程共享 data/*.json，
+// 高频竞争时 Atomics.wait 同步阻塞主线程累计 10-30s，事件循环全程停摆，
+// /health 与所有 agent 请求超时（实测网关反复「假死」）。压到 200ms：
+// 正常毫秒级临界区足够拿锁；极端竞争下快速失败（调用方有 catch，丢一行日志
+// 远好过整个网关卡死）。STALE_MS 同步压到 2s，孤儿锁更快回收。
+const STALE_MS = 2000;  // 锁文件超过这个年龄视为孤儿（临界区毫秒级，2s 极宽松）
+const WAIT_MS = 200;    // 抢锁总死限：事件循环最多阻塞 200ms，health 始终响应
 
 const backoffBuf = new Int32Array(new SharedArrayBuffer(4));
 const sleepSync = (ms) => {
@@ -27,6 +33,15 @@ const sleepSync = (ms) => {
 };
 
 const lockPathFor = (target) => `${target}.lock`;
+
+// 进程内已持有锁的重入计数（2026-11-23 僵死根因修复）。
+// withLock(target, fn) 的 fn 内部可能再次 withLock 同一文件（例如埋点写
+// requests.jsonl 时又触发一次同文件写入）。Node 单线程下临界区本就串行，
+// 重入时无需再抢跨进程锁，直接返回即可；否则 acquire 里的 sleepSync /
+// Atomics.wait 会同步阻塞主线程去等**自己手里**的锁，直到 10s 死限才超时，
+// 期间事件循环全程卡住（/health 与所有请求不响应），表现为网关反复「假死」。
+// 跨进程互斥不受影响：每个进程各有自己的 held 表，别的进程仍走 O_EXCL 抢锁。
+const held = new Map();
 
 function pidAlive(pid) {
   try { process.kill(pid, 0); return true; }
@@ -59,8 +74,11 @@ function stealIfStale(target) {
 }
 
 function acquire(target, deadline = Date.now() + WAIT_MS) {
+  // 同进程重入：直接放行并计数，绝不同步阻塞等待自己手里的锁
+  const own = held.get(target);
+  if (own) { own.n++; return; }
   for (;;) {
-    if (tryAcquire(target)) return;
+    if (tryAcquire(target)) { held.set(target, { n: 1 }); return; }
     stealIfStale(target);
     if (Date.now() >= deadline) {
       throw new Error(`filelock: acquire timeout for ${lockPathFor(target)}`);
@@ -70,6 +88,10 @@ function acquire(target, deadline = Date.now() + WAIT_MS) {
 }
 
 function release(target) {
+  // 重入未清零：只减计数，不真正解锁
+  const own = held.get(target);
+  if (own && own.n > 1) { own.n--; return; }
+  held.delete(target);
   try { fs.unlinkSync(lockPathFor(target)); } catch (e) { /* 已被拆走 */ }
 }
 
@@ -99,8 +121,8 @@ function renameAtomic(tmp, target) {
  * 调用约定：fn 的第一行应当把模块缓存置为失效（`cache = { mtime: -1, data: null }`），
  * 保证锁内 load() 读到的是别人刚写完的值，而不是自己进程里的旧快照。
  */
-function withLock(target, fn) {
-  acquire(target);
+function withLock(target, fn, waitMs) {
+  acquire(target, waitMs == null ? Date.now() + WAIT_MS : Date.now() + waitMs);
   try { return fn(); } finally { release(target); }
 }
 

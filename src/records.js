@@ -92,7 +92,9 @@ async function pointsSnapshot(cookie, account) {
     const agent = account ? web.agentFor(account) : null;
     const r = await web.api.quotaOverview(cookie, { agent });
     if (!r.ok) return null;
-    return { left: r.left, total: r.total, at: Date.now() };
+    // 带上 used：签到成功后要把这份实时快照回写账号 points（列表页只读磁盘
+    // 缓存），三字段齐了前端「可用/总量/已用」才不会有一个变成 undefined。
+    return { left: r.left, total: r.total, used: r.used, at: Date.now() };
   } catch (e) {
     return null;
   }

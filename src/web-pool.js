@@ -577,6 +577,22 @@ async function callStreamWithFailover(path, method, body, onChunk, opts = {}) {
   };
 }
 
+// 判据/管理端视图在读取状态前,把磁盘上的运维写盘（revive/freeze/disable 等
+// 冷路径操作）吸纳进本进程内存。mtime 未变时是一次 statSync 开销,不 load。
+//
+// 为什么必须显式调用：9080 与 9081 是两个进程,各自持有一份 pool 单例。
+// 热路径（noteSuccess/noteError）只写本进程内存 + 置脏,由 5s flusher 落盘;
+// 冷路径（管理端 revive 等）走 mutatePersisted 立即写盘。若判据只读本进程
+// 内存,一旦账号在 9080 内存里处于冷却,available()=false → 入口 503 拦掉所有
+// 请求 → 再无 noteSuccess 机会 → 磁盘上的 revive 永远同步不进来 → 自锁。
+// 判定前先同步,让磁盘权威状态有机会被看见,打断这个闭环。
+function syncState(opts = {}) {
+  // force=true：判据兜底路径，无条件按磁盘重建内存（忽略 mtime）——专治
+  // 「flusher 写盘失败导致内存僵尸冷却、磁盘 mtime 不变」的自锁。
+  try { return opts.force ? pool.reloadForced() : pool.reloadIfChanged(); }
+  catch (e) { return false; }
+}
+
 // 池状态快照，供管理端展示。惩罚态/计数从 src/pool.js 读（落盘、重启恢复），
 // token 缓存仍在本进程内存。旧字段（cooldown_until/fail_count/consecutive_fails）
 // 按新口径继续填充,管理端展示不需要改。
@@ -643,7 +659,7 @@ function forget(id) {
 
 module.exports = {
   getToken, callWithFailover, callStreamWithFailover, callModel, callModelStream,
-  pick, snapshot, probe, forget,
+  pick, snapshot, probe, forget, syncState,
   // 状态机喂入（task-runner 等绕过故障转移层的直连调用方也要喂,漏喂=状态机失明）
   markSuccess, markFailure,
   GATEWAY_HOST, GATEWAY_PREFIX, stateOf,

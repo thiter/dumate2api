@@ -51,13 +51,31 @@ function rotateIfNeeded(file, maxBytes = DEFAULT_MAX_BYTES, archiveSuffix = '.ol
 function append(file, line, maxBytes = DEFAULT_MAX_BYTES, archiveSuffix = '.old') {
   const buf = Buffer.isBuffer(line) ? line : Buffer.from(String(line), 'utf8');
   try {
-    filelock.withLock(file, () => {
-      rotateIfNeededLocked(file, maxBytes, archiveSuffix);
-      fs.appendFileSync(file, buf);
-    });
+    // 2026-11-24 事故修复：append-only 日志**去掉跨进程文件锁**。
+    //
+    // 为什么可以去掉：fs.appendFileSync(Buffer) 在 POSIX 走 O_APPEND 单次 write、
+    // Windows 走 FILE_APPEND_DATA——两者都保证「定位到文件末尾 + 写入」是原子操作，
+    // 多个进程各写一行不会互相插进中间。既然写入本身原子，就不需要文件锁来防撕裂。
+    //
+    // 为什么必须去掉（原来的锁造成的真实事故）：9080/9081/9084 三进程高频写同一批
+    // 日志，抢锁时 stealIfStale 会误拆「别的进程刚拿到、仍在临界区」的锁（判据只看
+    // ts 年龄，2s 即拆），拆了又被重建 → 形成活锁，所有进程在 80ms 死限内反复超时，
+    // 日志从此停写（实测 requests.jsonl 连续 6 小时 0 行，管理端「今日请求」冻结）。
+    // 删掉陈旧锁后立刻恢复写入——证明锁就是根因。
+    //
+    // 轮转必须在写入之前：超限时先把当前文件 rename 成 .old，新行才落进全新文件。
+    // 轮转用短死限锁（极低频，默认 16MB 一次）保护多进程不重复 rename；拿不到锁就
+    // 跳过本轮轮转、直接写入当前文件——最坏情况是这一轮没轮转，下次 append 会再检查，
+    // 绝不因为轮转抢锁而阻塞或丢失日志行。
+    try {
+      const st = fs.statSync(file);
+      if (st.size >= maxBytes) {
+        filelock.withLock(file, () => rotateIfNeededLocked(file, maxBytes, archiveSuffix), 50);
+      }
+    } catch (_) { /* 轮转抢锁失败：跳过轮转，继续写入当前文件 */ }
+    fs.appendFileSync(file, buf);
   } catch (e) {
-    // 锁超时/磁盘失败：账本丢一笔比拖垮请求路径轻（与散装时代的约定一致，
-    // 但现在至少不会静默交错）。留痕到 stderr，别吞得无影无踪。
+    // 磁盘失败（非锁）：留痕不抛，账本不该拖垮请求路径。
     try { process.stderr.write(`[jsonl] append failed for ${file}: ${e.message}\n`); } catch (_) { /* stderr 也没了 */ }
   }
 }
