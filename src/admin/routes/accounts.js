@@ -183,6 +183,57 @@ function alreadyRecordedGrant(accountId, grantedAt) {
   );
 }
 
+// 签到成功后把上游实时余额回写账号。列表页 GET /web-accounts 只读磁盘上
+// 的 points 缓存，而签到路径此前只把余额记进 activity/balance-hist，从不
+// 更新 account.points——于是一键签到后界面显示「今日已签」，积分余额却停在
+// 上一次刷新（甚至昨天）的旧值。这里用签到时抓到的实时快照补上，并刷新
+// points_at，让缓存与上游一致。快照缺失（接口失败）时返回空对象：宁可保留
+// 旧余额，也不能把 null 当 0 写进去伪造一个「余额清零」。
+function pointsPatch(snap) {
+  if (!snap || !Number.isFinite(snap.left)) return {};
+  const pts = { left: snap.left };
+  if (Number.isFinite(snap.total)) pts.total = snap.total;
+  if (Number.isFinite(snap.used)) pts.used = snap.used;
+  return { points: pts, points_at: Date.now(), last_error: '' };
+}
+
+// 2026-12-03 一键签到 500 根治：给账号写盘套一层「锁超时有限重试」。
+//
+// 事故复盘：9081 长跑近 20h 后，一键签到（Promise.all 并发两个账号写同一份
+// web-accounts.json）全部返回 500，真实异常是
+//   filelock: acquire timeout for data/web-accounts.json.lock
+// 磁盘上并没有死锁（新进程同数据同代码 2/2 成功），是老进程内部锁状态漂移
+// 叠加并发写，200ms 死限内抢不到锁就抛错。一次抛错 = 整个签到接口 500。
+//
+// 重试只针对 filelock 超时这一种「瞬时、可恢复」错误：
+//   - 只认错误文本里的 acquire timeout，磁盘满/权限错等其他异常照常抛出；
+//   - 有限次数（3 次）+ 短退避，绝不把网关卡成死循环；
+//   - 每次重试用同步短睡眠（临界区本就是同步写盘），不引入 async 竞态；
+//   - 重试耗尽则返回最后一次错误，交给调用方记失败记录，不再冒泡成 500。
+const LOCK_RETRY_TIMES = 3;
+const LOCK_RETRY_BACKOFF_MS = 25;
+function isLockTimeout(err) {
+  return !!err && typeof err.message === 'string'
+    && err.message.includes('filelock:')
+    && err.message.includes('acquire timeout');
+}
+function sleepSync(ms) {
+  try { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms); }
+  catch (e) { const end = Date.now() + ms; while (Date.now() < end) { /* 忙等兜底 */ } }
+}
+function patchAccount(id, patch) {
+  let last;
+  for (let i = 0; i < LOCK_RETRY_TIMES; i += 1) {
+    try { return accounts.patchInternal(id, patch); }
+    catch (err) {
+      last = err;
+      if (!isLockTimeout(err)) throw err;
+      if (i + 1 < LOCK_RETRY_TIMES) sleepSync(LOCK_RETRY_BACKOFF_MS);
+    }
+  }
+  throw last;
+}
+
 // 签到结果写回账号记录。抽出来单独一个函数是因为「一键签到」和
 // 「单账号签到」两条路径都要用，且都要在失败时记下原因。
 async function doCheckin(account) {
@@ -199,7 +250,7 @@ async function doCheckin(account) {
 
   const info = await web.api.loginBonusInfo(account.cookie, { agent });
   if (!info.ok) {
-    accounts.patchInternal(account.id, {
+    patchAccount(account.id, {
       last_error: info.error,
       last_login_ok_at: info.expired ? null : account.last_login_ok_at,
     });
@@ -213,9 +264,11 @@ async function doCheckin(account) {
   // 已签到就不再打上游：签到接口本身幂等，但重复调用没有意义，
   // 而且会让「今天是否签到成功」这件事难以判断
   if (info.has_issued) {
-    accounts.patchInternal(account.id, {
+    patchAccount(account.id, {
       last_error: '',
       last_login_ok_at: Date.now(),
+      // 已签到分支也刷新余额：这正是「今日已签但余额显示旧值」的高发场景
+      ...pointsPatch(account._pointsBefore),
       checkin: {
         ...account.checkin,
         last_result: 'already',
@@ -268,9 +321,11 @@ async function doCheckin(account) {
   const afterPoints = res.ok ? await records.pointsSnapshot(account.cookie, account) : null;
   const pd = records.pointsDelta(account._pointsBefore, afterPoints);
 
-  accounts.patchInternal(account.id, {
+  patchAccount(account.id, {
     last_error: res.ok ? '' : res.error,
     last_login_ok_at: res.ok ? Date.now() : account.last_login_ok_at,
+    // 签到成功后回写实时余额；失败时不写，避免把失败前抓到的旧快照当成新余额
+    ...(res.ok ? pointsPatch(afterPoints) : {}),
     checkin: {
       ...account.checkin,
       last_at: res.ok ? Date.now() : account.checkin.last_at,
@@ -560,7 +615,20 @@ const routes = [
       if (!targets.length) return sendJSON(res, 200, { results: [], ok_count: 0, fail_count: 0 });
       // 签到记录里要写账号名，先补昵称——否则 activity.jsonl 会冻结占位名
       await backfillAll(targets);
-      const results = await Promise.all(targets.map((a) => doCheckin(a)));
+      // 逐账号兜底：2026-12-03 事故里，patchAccount 有限重试耗尽后若直接
+      // reject，Promise.all 会把一个账号的锁失败放大成整个接口 500。这里
+      // 把异常转成该账号的结构化失败，保证「单个失败不影响其余」的语义。
+      const results = await Promise.all(targets.map(async (a) => {
+        try { return await doCheckin(a); }
+        catch (err) {
+          return {
+            id: a.id,
+            name: accounts.displayName(a),
+            ok: false,
+            error: err.message || String(err),
+          };
+        }
+      }));
       const ok = results.filter((r) => r.ok).length;
       require('../../admin/auth').audit('admin', 'web_checkin_all', '', `${ok}/${results.length}`);
       return sendJSON(res, 200, { results, ok_count: ok, fail_count: results.length - ok });
