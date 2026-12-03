@@ -19,7 +19,11 @@
 // cookie-proxy 转发，我们这里直接带 cookie 请求云端。
 const https = require('https');
 
-const BASE = process.env.DUMATE_WEB_BASE || 'https://www.dumate.cn';
+// 2026-12-03 起成长计划接口（tasks / draw/status / task/complete）只在
+// dumate.baidu.com 上开放；老域 www.dumate.cn 对这些路径统一回
+// 403 {"error":"forbidden"}（积分接口两边都 200，不能拿积分接口探活判断域名）。
+// DUMATE_WEB_BASE 仍可覆盖，便于迁移期回退。
+const BASE = process.env.DUMATE_WEB_BASE || 'https://dumate.baidu.com';
 const TIMEOUT = parseInt(process.env.DUMATE_WEB_TIMEOUT || '20000', 10);
 
 function request(cookie, method, urlPath, body, opts = {}) {
