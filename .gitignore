@@ -59,8 +59,10 @@ scheduler/*.json
 # --- skills/plugins 生态的生成物（那两个目录本身已忽略，这里补上同源文件）---
 skill-categories.json
 
-# --- 本地会话产物（Claude Code 运行时状态，不属项目资产）---
+# --- 本地会话产物（Claude Code / WorkBuddy 运行时状态，不属项目资产）---
 .claude/
+# .workbuddy/memory/ 是本机工作日志与项目约定（含个人偏好），不入库
+.workbuddy/
 
 # --- Archify 生成的图（本地产物，单文件 HTML，不属项目资产）---
 .archify/
