@@ -1,11 +1,26 @@
 <template>
   <div class="page">
+    <!-- TRAE/Qoder/WorkBuddy 三通道的登录态组件自带 PageHeader（副标题按通道
+         状态切换、右侧挂刷新按钮），这里的外层页头只在千问与搭子分支出现——
+         不然一页两个「登录态」标题（截图核对过的显示混乱） -->
     <PageHeader
+      v-if="isQw || !(isTw || isQd || isWb)"
       title="登录态"
-      :sub="isTw ? 'TRAE Work 登录态（凭证自持）'
-        : isQd ? 'Qoder 登录态（凭证自持，无需客户端）'
-        : isQw ? '千问办公客户端登录态（只读）'
-        : isWb ? 'WorkBuddy 登录态（凭证自持，双区域）' : '客户端当前状态（只读）'"
+      :sub="isQw ? '千问办公账号池（自持凭证）' : '客户端当前状态（只读）'"
+    >
+      <template #actions>
+        <!-- 页面很长，读失败/怀疑过期时整页刷新太重，这里给个轻量重拉 -->
+        <a-button size="small" @click="load">刷新</a-button>
+      </template>
+    </PageHeader>
+
+    <!-- 搭子分支读取失败横幅：失败不能被读成「未登录 / 没有发现进程」 -->
+    <a-alert
+      v-if="!isQw && !(isTw || isQd || isWb) && accErr"
+      type="error"
+      show-icon
+      :message="accErr"
+      description="读取搭子客户端登录态失败；下面显示的是「未知」，不代表真实状态。可点右上角刷新重试。"
     />
 
     <!-- ============ TRAE Work：凭证自持，可自动续期（与千问的只读相反） ============ -->
@@ -19,13 +34,36 @@
 
     <!-- ============ 千问办公：单账号直连，登录态在官方客户端的 auth-v2.dat ============ -->
     <template v-else-if="isQw">
-      <a-alert type="info" show-icon message="只读页面">
+      <a-alert type="info" show-icon message="自持凭证账号池">
         <template #description>
-          千问办公的登录态由官方客户端维护（Electron safeStorage 加密的 auth-v2.dat）。
-          管理端只读取，不做写入——两边各写一次会互相把对方的登录态刷掉。
-          需要换账号请在千问办公客户端里操作。
+          千问办公已改为自持凭证（data/qwenwork-accounts.json），不再读官方客户端的 auth-v2.dat。
+          可通过设备授权添加账号，也可导入从客户端解出的登录态；单号可换指纹排查风控。
         </template>
       </a-alert>
+
+      <div class="flex gap-2">
+        <a-button type="primary" size="small" @click="qwImportOpen = true">导入登录态</a-button>
+        <a-popconfirm title="对第一个账号换指纹？不换号、不换 token。" @confirm="rotateQwFingerprint(qwAccounts[0]?.id)">
+          <a-button size="small" :disabled="!qwAccounts.length">换指纹（首个账号）</a-button>
+        </a-popconfirm>
+      </div>
+
+      <a-modal v-model:open="qwImportOpen" title="导入千问办公登录态" :footer="null" width="520">
+        <a-alert type="info" show-icon class="mb-3"
+          message="access token 必填；refresh token 与 uid 可选（填 uid 会拉取昵称与套餐）" />
+        <a-form layout="vertical" @finish="submitQwImport">
+          <a-form-item label="Access Token" name="access" :rules="[{ required: true, message: '请填 access token' }]">
+            <a-textarea v-model:value="qwImportForm.access" :rows="3" placeholder="eyJ..." />
+          </a-form-item>
+          <a-form-item label="Refresh Token（可选）">
+            <a-textarea v-model:value="qwImportForm.refresh" :rows="2" />
+          </a-form-item>
+          <a-form-item label="UID（可选）">
+            <a-input v-model:value="qwImportForm.uid" placeholder="从客户端解出的 uid" />
+          </a-form-item>
+          <a-button type="primary" html-type="submit" :loading="qwImporting">导入</a-button>
+        </a-form>
+      </a-modal>
 
       <a-alert
         v-if="qw && !qw.ok"
@@ -36,7 +74,7 @@
       />
 
       <template v-if="qw?.ok">
-        <a-row :gutter="[16, 16]" class="mt-4">
+        <a-row :gutter="[16, 16]">
           <a-col :span="8" :xs="24" :sm="8">
             <a-card :bordered="false" class="h-full">
               <a-statistic title="登录账号" :value="qw.account?.name || '—'" />
@@ -70,7 +108,7 @@
           </a-col>
         </a-row>
 
-        <a-row :gutter="[16, 16]" class="mt-4">
+        <a-row :gutter="[16, 16]">
           <a-col :span="12" :xs="24" :sm="12">
             <a-card title="账号信息" :bordered="false" class="h-full">
               <a-descriptions :column="1" size="small" bordered>
@@ -153,7 +191,7 @@
           </a-col>
         </a-row>
 
-        <a-card v-if="qw.account?.entitlements" title="套餐额度" :bordered="false" class="mt-4">
+        <a-card v-if="qw.account?.entitlements" title="套餐额度" :bordered="false">
           <div class="text-xs text-slate-500 mb-3">
             千问办公按「页面数 / 月请求数 / 流量」限额，与积分是两套计量
           </div>
@@ -169,7 +207,7 @@
                 <div class="qw-pool-label">月请求数</div>
                 <div class="qw-pool-value num">
                   {{ qw.account.entitlements.monthRequests != null
-                    ? qw.account.entitlements.monthRequests.toLocaleString('zh-CN') : '—' }}
+                    ? fmtInt(qw.account.entitlements.monthRequests) : '—' }}
                 </div>
               </div>
             </a-col>
@@ -234,7 +272,7 @@
         </a-col>
       </a-row>
 
-      <a-row :gutter="[16, 16]" class="mt-4">
+      <a-row :gutter="[16, 16]">
         <a-col :span="12" :xs="24" :sm="12">
           <a-card title="登录态" :bordered="false">
             <a-empty v-if="!data?.login.ok" :description="data?.login.reason || '读取失败'" />
@@ -313,7 +351,7 @@
         </a-col>
       </a-row>
 
-      <a-card title="安装完整性" :bordered="false" class="mt-4">
+      <a-card title="安装完整性" :bordered="false">
         <a-table
           size="small"
           :pagination="false"
@@ -338,11 +376,14 @@
           </template>
         </a-table>
         <div class="text-xs text-slate-400 mt-2">
-          安装目录：<span class="break-all">{{ data?.install.dir }}</span>
+          安装目录：<span class="break-all">{{ data?.install.dir ?? '不适用（桌面客户端仅支持 Windows）' }}</span>
+        </div>
+        <div v-if="data?.install.platform_note" class="text-xs text-amber-700 mt-1">
+          {{ data.install.platform_note }}
         </div>
       </a-card>
 
-      <a-card title="上游" :bordered="false" class="mt-4">
+      <a-card title="上游" :bordered="false">
         <a-descriptions :column="2" size="small" bordered>
           <a-descriptions-item label="发现端口">
             {{ data?.upstream.port ?? '未发现' }}
@@ -359,7 +400,10 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onMounted, ref, watch } from 'vue'
+import { computed, onMounted, reactive, ref, watch } from 'vue'
+import { App } from 'ant-design-vue'
+
+const { message } = App.useApp()
 import PageHeader from '@/components/PageHeader.vue'
 import client from '@/api/client'
 import { channelStore, isTraework, isQwenwork, isQoder, isWorkBuddy } from '@/stores/channel'
@@ -369,10 +413,49 @@ import WorkBuddyLoginState from '@/components/workbuddy/WorkBuddyLoginState.vue'
 import { qwenworkApi } from '@/api/qwenwork'
 import type { QwLogin } from '@/api/qwenwork'
 import type { AccountData } from '@/api/account'
+import { fmtTime, fmtInt } from '@/utils/format'
+
+// 时间戳格式化统一走 utils/format（24 小时制；原 dateText 是 12 小时制，统一口径）
+const dateText = fmtTime
 
 const data = ref<AccountData | null>(null)
+// 搭子分支读取失败横幅：失败不能被读成「未登录/没有进程」
+const accErr = ref('')
 // 千问办公的登录态：来自官方客户端 auth-v2.dat，只读
 const qw = ref<QwLogin | null>(null)
+// A4/A5：导入登录态 + 单号换指纹
+const qwImportOpen = ref(false)
+const qwImporting = ref(false)
+const qwImportForm = reactive({ access: '', refresh: '', uid: '' })
+const qwAccounts = computed(() => (qw.value as any)?.accounts || [])
+
+async function submitQwImport() {
+  if (qwImporting.value) return
+  qwImporting.value = true
+  try {
+    await qwenworkApi.importAccount({
+      access: qwImportForm.access,
+      refresh: qwImportForm.refresh || undefined,
+      uid: qwImportForm.uid || undefined,
+    })
+    message.success('导入成功')
+    qwImportOpen.value = false
+    qwImportForm.access = ''
+    qwImportForm.refresh = ''
+    qwImportForm.uid = ''
+    await load()
+  } catch (e: any) { message.error(e?.message || '导入失败') }
+  finally { qwImporting.value = false }
+}
+
+async function rotateQwFingerprint(id: string | number | undefined) {
+  if (!id) return
+  try {
+    await qwenworkApi.rotateFingerprint(id)
+    message.success('指纹已更换')
+    await load()
+  } catch (e: any) { message.error(e?.message || '换指纹失败') }
+}
 
 // 四条通道四种形态：搭子（有后端进程）、千问（单账号只读）、TRAE/Qoder（多账号自持）、
 // WorkBuddy（多账号自持，双区域）。isDirectChannel 只分「搭子 vs 直连」，直连内部
@@ -399,7 +482,7 @@ const activeAccount = computed(
   () => data.value?.login.accounts?.find((a) => a.active) ?? null,
 )
 
-const dateText = (ts: number) => new Date(ts).toLocaleString('zh-CN')
+
 
 // 登录态总体判断：refresh 过期最严重（无法续期），其次 access 过期
 const tokenStateText = computed(() => {
@@ -417,21 +500,33 @@ const tokenStateColor = computed(() => {
   return 'var(--lab-ok)'
 })
 
+let loadSeq = 0
 async function load() {
+  // 切通道时旧请求晚到会覆盖新通道的登录态（千问/搭子结构不同，串了就是假数据）
+  const seq = ++loadSeq
   // TRAE 的数据由子组件自己拉（它是自持凭证，字段与千问不同），
   // 这里只负责千问与搭子两条
   if (isTw.value) return
   if (isQw.value) {
     try {
       const { data: d } = await qwenworkApi.login()
-      qw.value = d
+      if (seq === loadSeq) qw.value = d
     } catch (e: any) {
-      qw.value = { ok: false, error: e?.message || '读取失败' } as QwLogin
+      if (seq === loadSeq) qw.value = { ok: false, error: e?.message || '读取失败' } as QwLogin
     }
     return
   }
-  const { data: d } = await client.get('/account')
-  data.value = d
+  try {
+    const { data: d } = await client.get('/account')
+    if (seq !== loadSeq) return
+    data.value = d
+    accErr.value = ''
+  } catch (e: any) {
+    if (seq !== loadSeq) return
+    // 千问分支有 catch，搭子分支原来裸奔：失败 = unhandled rejection +
+    // 整页渲染成「未知 / 未登录」的假空态
+    accErr.value = e?.response?.data?.error || e?.message || '读取登录态失败'
+  }
 }
 
 watch(() => channelStore.current, load)

@@ -1,13 +1,13 @@
 # dumate2api
 
-> 架构与代码详解见 [ARCHITECTURE.md](ARCHITECTURE.md)。
+> 架构与代码详解见 [ARCHITECTURE.md](ARCHITECTURE.md)，开发约定与踩坑清单见 [CLAUDE.md](CLAUDE.md)，面向使用者的完整说明见 **[用户使用手册](docs/USER_MANUAL.md)**。
 
 ![license](https://img.shields.io/badge/license-MIT-green)
 ![node](https://img.shields.io/badge/node-%3E%3D18-brightgreen)
-![platform](https://img.shields.io/badge/platform-Windows-blue)
+![platform](https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux%20%7C%20Docker-blue)
 ![deps](https://img.shields.io/badge/gateway%20deps-0-brightgreen)
 
-**四条上游 → 三协议网关。** 把百度搭子（DuMate）、千问办公、TRAE Work、Qoder 统一转成 **OpenAI / Anthropic / Google 兼容 API**，供 Codex CLI、Claude Code、cc-switch 等客户端使用；附带网页控制台，管理账号、签到、积分与请求埋点。完整使用说明见 **[用户使用手册](docs/USER_MANUAL.md)**。
+**五条上游 → 三协议网关（含 Responses）。** 把百度搭子（DuMate）、千问办公、TRAE Work、Qoder、WorkBuddy 统一转成 **OpenAI / Anthropic / Google 兼容 API**，供 Codex CLI、Claude Code、cc-switch 等客户端使用；附带深色控制台管理账号、签到、积分与请求埋点，另有 **MCP stdio / CLI** 两种免 HTTP 的使用形态。
 
 <p align="center">
   <img src="assets/screenshots/dashboard.png" alt="管理端仪表盘" width="860" />
@@ -15,33 +15,62 @@
 
 ```
 Codex CLI ──── OpenAI / Responses ─┐
-Claude Code ──── Anthropic ────────┼──→ dumate2api ──┬──→ 百度搭子（网页凭证 / 本地 :8980）
-任意客户端 ──── Google ────────────┘                 ├──→ 千问办公（进程内直连）
-                                                    ├──→ TRAE Work（进程内直连）
-                                                    └──→ Qoder（进程内直连）
+Claude Code ──── Anthropic ────────┼──→ DuMate2API :9080 ──┬──→ 百度搭子（网页凭证 / 本地 :8980）
+任意客户端 ──── Google ────────────┘                       ├──→ 千问办公（进程内直连）
+                                                          ├──→ TRAE Work（进程内直连，cn / intl）
+                                                          ├──→ Qoder（进程内直连，cn / global）
+                                                          └──→ WorkBuddy（进程内直连，cn / global）
 ```
 
 ## 特性
 
-- **三协议 + Responses** —— OpenAI / Anthropic / Google 全覆盖，含 Codex CLI 0.155+ 只认的 `responses` 线格式
-- **四通道前缀分流** —— 靠模型名前缀显式路由，未知前缀直接 400，不静默回落
-- **零客户端依赖** —— 四条通道凭证均自持；千问与 Qoder 的签名是纯本地算法，不需要官方 wasm 或客户端
+- **三协议 + Responses** —— OpenAI / Anthropic / Google 全覆盖，含 Codex CLI 0.155+ 只认的 `responses` 线格式；流式输出、原生工具调用、图像输入、缓存命中用量全链路保真
+- **五通道前缀分流** —— 靠模型名前缀显式路由，未知前缀直接 400，不静默回落；另有 `qianfan/` 千帆原生透传（唯一支持 JSON mode 的端点）、`qwen-acp/` 千问 ACP 会话、`traebao/` TRAE 宝链路、`dm-auto-model/` 搭子自动三档
+- **零客户端依赖** —— 五条通道凭证均自持；千问与 Qoder 的签名是纯本地算法，WorkBuddy 的浏览器只是授权面，都不需要官方客户端常驻
 - **网关零第三方依赖** —— 只用 Node 内置模块（`playwright-core` 仅管理端浏览器登录器使用）
-- **网页控制台** —— 仪表盘、模型管理、积分明细（含按月/按年签到详情）、用量统计、请求日志、聊天测试台
-- **签到与积分** —— 签到幂等、可定时；抽奖消耗不可逆，只留手动
+- **深色控制台** —— 仪表盘、用量统计（含请求日志）、积分明细（含余额趋势）、模型管理、媒体与搜索、聊天测试台、运维（日志 + 告警）、数据管理（备份 + 存储）、账户管理（admin / viewer 双角色）
+- **签到与积分** —— 签到幂等、可定时、支持补签；抽奖消耗不可逆，只留手动
+- **账号迁移工具** —— 备份与还原、账号导入导出、五通道软删除回收站（30 天可恢复）
 
 ## 快速开始
 
+**方式一：下载发行包（推荐）**——[Releases](https://github.com/wearetheone777/dumate2api/releases) 里的 `dumate2api-v<版本>.zip` 解压即跑，只需本机有 **Node 18+**（前端已构建、唯一运行期依赖 `playwright-core` 已打进包，不需要 git / pnpm）：
+
+```bash
+unzip dumate2api-v2.1.0.zip && cd dumate2api-v2.1.0
+./start.sh              # macOS / Linux（Windows 双击 start.bat）
+```
+
+包内布局与仓库根一致（`src/` + `web/dist/` + 启动脚本 + `data/` 运行时生成），缺的是 `test/` / `tools/` / `web/src` 与根目录探针脚本——要改代码或跑测试请用下面的方式二。每个包附 `.sha256`，`sha256sum -c` 可校验。
+
+**方式二：从源码跑**：
+
 ```bash
 git clone <repo-url> && cd dumate2api
-npm install
-npm start                  # 网关 http://127.0.0.1:9080
-npm run admin              # 管理端 http://127.0.0.1:9081（另开终端）
+pnpm install               # 推荐：仓库锁文件是 pnpm-lock.yaml
+pnpm start                 # 网关 http://127.0.0.1:9080
+pnpm admin                 # 管理端 http://127.0.0.1:9081（另开终端）
 ```
 
 首次启动管理端会打印随机管理员口令，**只显示一次**。
 
-> 本仓库日常开发用 `start-dev.bat`（网关 9082 + 管理端 9083）；9080/9081 留给 `stable/` 快照对外服务，两者互不影响。
+> **npm 也能用**：`npm install` / `npm start` / `npm run admin` 与 pnpm 等价（scripts 是通用的，没有 pnpm 专属字段）。区别只在依赖树：pnpm 用内容寻址存储 + 符号链接，npm 是扁平 `node_modules`。
+> **但不要混用**——两套锁文件并存会让「装到哪个版本」取决于谁最后跑过 install。仓库入库的是 `pnpm-lock.yaml`（`package-lock.json` 已在 `.gitignore` 里）。选定一种就一路用到底；用 npm 时把生成的 `package-lock.json` 留在本地即可，别提交。
+>
+> 没装 pnpm？`npm install -g pnpm@12`（`web/pnpm-workspace.yaml` 用的是 pnpm 12 的 `allowBuilds` 语法，pnpm 9 会报 `packages field missing or empty`）。
+
+> 端口只有一套默认值：网关 `9080` / 管理端 `9081`。`start-dev.bat` 与 `start.bat` 行为一致（同起这两个端口）。要并行跑第二个实例时，用 `DUMATE2API_PORT` / `DUMATE_ADMIN_PORT` / `DUMATE_ADMIN_GATEWAY_PORT` 显式错开。
+
+**macOS / Linux 启动脚本**：仓库自带 `start.sh` / `stop.sh` / `restart.sh`，与 Windows 的 `.bat` 同语义（起网关 + 管理端、按端口停、不动其它进程）：
+
+```bash
+./start.sh              # 后台起网关 + 管理端（幂等：端口已在监听则跳过；日志与 PID 落 data/）
+./start.sh --foreground # 前台跑网关，日志直接打终端，Ctrl+C 停止
+./stop.sh               # 停网关 + 管理端（先按 PID 文件，再按端口兜底）
+./restart.sh            # 先停后起
+```
+
+**平台边界**：网关本体与四条直连通道（千问 / TRAE / Qoder / WorkBuddy）是纯 Node，macOS / Linux **全功能可用**，默认走**网页凭证链路**（不依赖任何桌面客户端）。唯一跑不了的是**桌面后端链路**（`DUMATE_DUMATE_SOURCE=auto/desktop`）——它要拉起 `dumate-main-server.exe`（DuMate 桌面客户端的 Windows 后端），macOS / Linux 没有这个安装包；管理端「登录态」页在该平台会明确标注「桌面客户端仅支持 Windows」，不会给出 `D:\` 假路径让你排查。
 
 自检：
 
@@ -53,16 +82,55 @@ curl http://127.0.0.1:9080/v1/chat/completions \
   -d '{"model":"model-text","messages":[{"role":"user","content":"hello"}]}'
 ```
 
-**默认凭证来源是网页池**：网关启动时不探测、也不拉起桌面后端。要跑搭子通道，先在管理端「账号管理」登录一个网页账号（或粘贴 cookie）；想用桌面登录态则设 `DUMATE_DUMATE_SOURCE=auto`。千问 / TRAE / Qoder 在「登录态」页走 OAuth，全部无需官方客户端。
+**默认凭证来源是网页池**：网关启动时不探测、也不拉起桌面后端。要跑搭子通道，先在管理端「账号管理」登录一个网页账号（或粘贴 cookie）；想用桌面登录态则设 `DUMATE_DUMATE_SOURCE=auto`。千问 / TRAE / Qoder 走 OAuth；WorkBuddy 在「账号管理」页用「浏览器登录」（浏览器只是授权面，token 由上游签发），多账号每个账号各走一遍。全部无需官方客户端。
 
-## 四条通道
+**管理端界面需要先构建前端**（`web/dist` 不进仓库）：
+
+```bash
+cd web && pnpm install && pnpm build    # npm 亦可；开发时用 pnpm dev（Vite HMR，5173 端口）
+```
+
+没构建时管理端仍能启动，只是页面 404 并在日志提示 `web/dist/index.html missing`。
+
+**MCP / CLI（不经 HTTP，stdio 即信任边界）**：
+
+```bash
+pnpm mcp                   # MCP stdio 模式，挂进 Claude Desktop 等宿主
+pnpm cli "问题"            # CLI 单次问答；不带参数进交互式 REPL
+```
+
+两者进程内走网页凭证池（多账号轮询 + 故障转移全套复用），**不经 API Key 鉴权**——stdin/stdout 边界就是信任边界，只在本机使用。
+
+## Docker 部署
+
+```bash
+docker compose up -d --build
+docker compose logs | grep -A3 "初始管理员"   # 首次启动的管理员口令只打印一次
+```
+
+镜像分两阶段构建（前端 pnpm 构建 → 纯 Node 运行时），单容器跑两个进程——管理端查网关状态硬编码 `127.0.0.1`，拆成两个容器就读不到网关，不能拆。
+
+| 端口 | 用途 |
+|---|---|
+| 9080 | 网关（OpenAI / Anthropic / Google） |
+| 9081 | 管理端网页控制台 |
+| 18080 | TRAE OAuth 回环回调（compose 里默认注释：宿主端口空闲且浏览器与 Docker 同机时取消注释才有自动回调，否则登录时手动粘贴） |
+
+端口默认只绑宿主回环（`127.0.0.1:` 前缀），要局域网/公网访问改映射地址或上反向代理。鉴权强制开启——启动后在管理端「API Key」页签发，或设 `DUMATE2API_KEY`。
+
+- 数据（凭证、埋点、密钥）在 named volume `dumate2api-data`，升级镜像不丢；**凭证敏感，不要导出、不要打进镜像**
+- 容器内可用：五条通道全部功能 + 管理端。搭子走网页凭证；千问 / TRAE / Qoder / WorkBuddy 走 OAuth（WorkBuddy 是打开授权链接 + 服务端轮询，容器内照常可用）
+- 容器内不可用：Windows 桌面后端链路（`DUMATE_DUMATE_SOURCE=auto` 无意义）；搭子「浏览器登录」抓 cookie（需要本机浏览器，改用「粘贴 cookie」）
+
+## 五条通道
 
 | 通道 | 上游 | 凭证 | 需要官方客户端 |
 |---|---|---|---|
 | **百度搭子**（DuMate） | 网页接口 / 本地 :8980 | 网页 cookie（默认）/ 桌面登录态 | **否**（`DUMATE_DUMATE_SOURCE=auto` 才用桌面链路） |
 | **千问办公**（QwenWork） | 云端网关，进程内直连 | 自持（OAuth Device Flow） | **否**（签名纯本地） |
-| **TRAE Work** | 云端网关，进程内直连 | 自持（OAuth） | 否 |
-| **Qoder** | 云端网关，进程内直连 | 自持（OAuth Device Flow） | **否**（签名纯本地） |
+| **TRAE Work** | 云端网关，进程内直连 | 自持（OAuth，国内 / 国际双区域） | 否 |
+| **Qoder** | 云端网关，进程内直连 | 自持（OAuth Device Flow，国内 / 国际） | **否**（签名纯本地） |
+| **WorkBuddy** | 云端网关，进程内直连 | 自持（浏览器授权 / 导入客户端认证文件 / 粘贴 token） | **否**（浏览器只是授权面） |
 
 | 调用方传的模型名 | 路由到 |
 |---|---|
@@ -70,16 +138,30 @@ curl http://127.0.0.1:9080/v1/chat/completions \
 | `qwen/pro` / `qwen/flash` | 千问办公 |
 | `traework/glm-5.2` | TRAE Work |
 | `qoder/gfmodel` | Qoder |
+| `workbuddy/glm-5.3` | WorkBuddy |
+| `qianfan/qwen3.5-35b-a3b` | 千帆原生透传（唯一支持 `response_format` JSON mode；模型名必须是千帆原生名） |
+| `dm-auto-model/text.L0` 等 | 搭子自动三档（档位编码在模型名里，全名透传） |
+| `qwen-acp/<模型>` / `traebao/<模型>` | 千问 ACP 会话 / TRAE 宝链路（进阶用法见 [CLAUDE.md](CLAUDE.md)） |
 | 未知前缀（如 `qwn/pro`） | **400 报错，不静默回落** |
 
 > 千问与 Qoder 共用同一套 COSY 协议和一份本地签名实现（`src/cosy.js`）。千问做重创作/长任务用 `pro`（`flash` 会播报进度就收尾）；Qoder 零额度时聊天会挂起，**签到是通道可用的前提**，且倍率差 14 倍、调试用 0.1 档（`gfmodel` 等）。细节与实测数据见 [CLAUDE.md](CLAUDE.md)。
+
+> **WorkBuddy** 是腾讯 Copilot 系 AI 编程助手（与 CodeBuddy 同源），**双区域独立账号池**：国内 WorkBuddy（`copilot.tencent.com`）与国际 WorkBuddy AI（`workbuddy.ai`），端点、模型表、凭证域都不通用。模型名前缀 `workbuddy/`（如 `workbuddy/glm-5.3`），上游是标准 OpenAI SSE，流式原样透传；图像输入透传天然支持。要点：
+>
+> - **登录走浏览器授权**（账号管理页「浏览器登录」）：浏览器只是授权面，token 由上游按 CLI 形态签发——多账号即每个账号各走一遍（换账号或无痕窗口），不依赖官方客户端的单一登录态
+> - **签到仅国内版**（幂等、可定时）；国际版如实显示「不支持」，不是错误
+> - **风控连坐保护**：账号级受限（11140）默认**不换号**、整区域暂停一段时间——出口指纹被上游扫到时，换号等于把同一指纹挨个报给风控；宁可少服务一会儿，也别把账号送走
+> - **国内 CLI 对话当前不实时扣套餐**（公测/活动口径）：计费探针 `delta=null` 是如实测量，不是故障；FEFO 临期优先仍有意义（套餐包会到期作废）
+> - 另有模型目录外的**成长任务补领**与 6004 额度窗口探针（管理端手动入口，自动清扫默认关）
+>
+> 细节与实测数据见 [docs/CHANNEL-WORKBUDDY.md](docs/CHANNEL-WORKBUDDY.md)。
 
 ## 客户端配置
 
 | 标签 | API 格式 | Base URL | Key | 模型 |
 |---|---|---|---|---|
-| Claude | `anthropic` | `http://127.0.0.1:9080` ← 不加 `/v1` | `nokey` | `model-text` |
-| Codex | `openai_responses` | `http://127.0.0.1:9080/v1` ← 要加 `/v1` | `nokey` | `model-text` |
+| Claude | `anthropic` | `http://127.0.0.1:9080` ← 不加 `/v1` | 管理端签发的 key | `model-text` |
+| Codex | `openai_responses` | `http://127.0.0.1:9080/v1` ← 要加 `/v1` | 管理端签发的 key | `model-text` |
 
 Codex 的 `config.toml`：
 
@@ -90,30 +172,53 @@ model_provider = "dumate"
 name = "DuMate local proxy"
 base_url = "http://127.0.0.1:9080/v1"
 wire_api = "responses"          # 0.155+ 只认 responses
-requires_openai_auth = true
+requires_openai_auth = true     # 鉴权强制开启：网关校验 Authorization: Bearer <key>
+env_key = "DUMATE_API_KEY"      # Codex 从该环境变量取 key（填管理端签发的值）
 ```
 
+> 管理端「API Key」页的「接入配置」tab 可一键写入 Claude Code / Codex CLI / cc-switch 的本机配置（写入前有 diff 预览，密钥展示打码）。
+
+## 端点一览
+
+**LLM 协议入口**（每条都按模型名前缀分流五通道）：
+
 | 端点 | 协议 |
-|------|------|
-| `POST /v1/chat/completions` | 聊天补全 |
+|---|---|
+| `POST /v1/chat/completions` | 聊天补全（OpenAI） |
 | `POST /v1/responses` 或 `/responses` | Responses（Codex CLI） |
-| `POST /v1/messages` 或 `/messages` | Anthropic Messages |
+| `POST /v1/messages` 或 `/messages` 或 `/api/v1/messages` | Anthropic Messages |
+| `POST .../count_tokens` | Anthropic token 估算（字符数 / 4，仅够客户端算预算） |
 | `GET /v1beta/models` / `POST .../generateContent` | Google Generative Language |
-| `GET /v1/models` / `GET /health` | 模型列表 / 健康检查 |
+| `GET /v1/models` / `GET /health` / `GET /v1/usage` | 模型列表 / 健康检查 / key 用量 |
+
+**媒体与工具**（通道专属，语义互不抢）：
+
+| 端点 | 通道 |
+|---|---|
+| `POST /v1/images/generations` · `/v1/audio/speech` · `/v1/videos/generations` | 搭子（生图 / TTS / 视频，异步任务自动轮询） |
+| `POST /v1/search/web` · `/v1/search/images` · `/v1/voice/polish` · `/v1/files/upload` | 千问（联网搜索 / 图搜 / 语音润色 / 附件上传） |
+| `POST /v1/search/agenttool` · `/v1/webfetch` · `/v1/embeddings` · `/v1/audio/transcriptions` | WorkBuddy（工具面） |
+
+管理端「媒体与搜索」页为前三组提供免 key 试调入口（与聊天测试台同定位，消耗真实额度）。
 
 ## 管理端
 
 <p align="center">
-  <img src="assets/screenshots/models.png" alt="模型管理" width="420" />
   <img src="assets/screenshots/usage.png" alt="用量统计" width="420" />
   <img src="assets/screenshots/points.png" alt="积分明细" width="420" />
 </p>
 
 <p align="center">
+  <img src="assets/screenshots/balance-trend.png" alt="余额趋势（全通道）" width="860" />
+</p>
+
+<p align="center"><sub>余额趋势：30 分钟网格抽样 + 逐条余额流水，实测段实线、估计段虚线；窗口消耗是下界、估计值是上界，两者不混算。</sub></p>
+
+<p align="center">
   <img src="assets/screenshots/checkin.png" alt="签到详情（按月/按年）" width="860" />
 </p>
 
-<p align="center"><sub>签到详情：每个账号的当月日历 + 全年各月汇总，切换月份即可回看。搭子 / TRAE / Qoder 共用同一视图，本地账本覆盖起点如实标出。</sub></p>
+<p align="center"><sub>签到详情：每个账号的当月日历 + 全年各月汇总，切换月份即可回看。搭子 / TRAE / Qoder / WorkBuddy 共用同一视图，本地账本覆盖起点如实标出。</sub></p>
 
 <p align="center">
   <img src="assets/screenshots/tasks-lottery.png" alt="签到、任务与抽奖" width="860" />
@@ -121,53 +226,95 @@ requires_openai_auth = true
 
 <p align="center"><sub>账号管理页：一键签到 / 单账号签到与抽奖 / 跑任务 / 一键抽奖，后台自动轮询的间隔策略如实展示；任务记录并入积分明细的操作流水。</sub></p>
 
-顶栏切换通道，各页面据此显示对应数据。
+<p align="center">
+  <img src="assets/screenshots/models.png" alt="模型管理（通道元信息 / 模型信息表 / 额度卡）" width="860" />
+</p>
+
+顶栏切换通道与区域，各页面据此显示对应数据；页面按「用户要回答什么问题」组织，相关的合并为 tab：
 
 | 页面 | 回答什么问题 |
 |---|---|
 | 仪表盘 | 各通道健康、用量、账号状态、即将过期积分 |
 | 模型管理 | 有哪些模型、上下文/输出上限、倍率、额度还剩多少 |
-| 积分明细 | 积分从哪来、怎么没的；签到详情按月/按年查看 |
-| 用量统计 / 请求日志 | 趋势与逐条明细（含每条请求花的积分） |
-| API Key / 账号管理 / 聊天测试台 | 签发密钥 / 增删账号跑任务 / 免密钥试调模型 |
+| 积分明细 | 积分从哪来、怎么没的；签到详情按月/按年查看，余额趋势（含临期筛选） |
+| 用量统计 / 请求日志 | 同一页两个 tab：趋势（含 TTFB 分布、缓存命中率）与逐条明细（含每条请求花的积分、上游真实模型） |
+| 媒体与搜索 | 生图 / TTS / 视频 / 联网搜索 / 图搜的免 key 试调台 |
+| 聊天测试台 | 验证某个模型名能不能跑通（真实计费） |
+| API Key | 签发密钥、子 Key 配额、接入配置一键写入（含 diff 预览） |
+| 登录态 / 账号管理 | 各通道账号池增删、签到任务、导入导出、回收站 |
+| 通道风控 | 并发 / 最小间隔 / 重试 / 限流上限，面板值热生效（网关无需重启） |
+| 运维 | 运行日志（SSE 实时 + 按天归档导出）与告警 / `/metrics` |
+| 数据管理 | 备份与还原（分区导出、脱敏可选项）、存储管理（预览后清理） |
+| 账户管理 | 管理员 / 只读（viewer）双角色，操作审计 |
 
-> **四条通道的账各自独立，不能相加**：搭子靠上游账单 + 余额游标，千问是三个积分池，TRAE 是每账号独立 credits，Qoder 是订阅 + 赠送两块。
+> **五条通道的账各自独立，不能相加**：搭子靠上游账单 + 余额游标，千问是「月度 + 长期」两池，TRAE 是每账号独立 credits，Qoder 是订阅 + 赠送两块（含到期批次账本），WorkBuddy 是套餐剩余额（精确到小数；国内 CLI 对话当前不实时扣套餐）。
 
 ## 常用环境变量
 
 | 变量 | 默认 | 说明 |
 |---|---|---|
-| `DUMATE2API_PORT` / `_HOST` | `9080` / `127.0.0.1` | 网关监听 |
-| `DUMATE_REQUIRE_KEY` | 关闭 | 设 `1` 才校验 API Key。**对外暴露必须打开** |
+| `DUMATE2API_PORT` / `_HOST` | `9080` / `127.0.0.1` | 网关监听（容器镜像内已绑 `0.0.0.0`） |
+| `DUMATE2API_KEY` | 未设 | env 兜底 API key（命中即放行）；正式签发与管理在管理端「API Key」页。**鉴权强制开启**，无 key 的模型请求一律 401，`DUMATE_REQUIRE_KEY` 已废除 |
 | `DUMATE_DUMATE_SOURCE` | `web` | 搭子凭证来源。默认 `web` = 只用网页凭证，不需要客户端；`auto`（别名 `desktop`）= 桌面优先、不可用回落网页池 |
-| `DUMATE_ADMIN_PORT` / `DUMATE_ADMIN_GATEWAY_PORT` | `9081` / `9080` | 管理端监听 / 管理端读哪个网关；开发实例设为 `9083` / `9082` |
+| `DUMATE_ADMIN_PORT` / `DUMATE_ADMIN_GATEWAY_PORT` | `9081` / `9080` | 管理端监听 / 管理端读哪个网关（默认即对；并行多实例时才需错开） |
+| `DUMATE_ADMIN_DATA` | `<repo>/data` | 数据目录，管理端与网关必须一致 |
+| `DUMATE_MIN_MAX_TOKENS` | `65536` | 搭子输出预算下限（思维链与正文共用预算，低于它会被 reasoning 吃光正文） |
 | `DUMATE_QWENWORK_AUTOSTART` / `DUMATE_TRAEWORK_AUTOSTART` | `auto` | 设 `off` 关闭对应通道 |
-| `DUMATE_AUTO_CHECKIN_HOUR` / `_MINUTE` | `9` / `17` | 每日自动签到（**两个都要设**） |
+| `DUMATE_THROTTLE_MAX_MS` | `600000` | 排队限流冷却上限；管理端「通道风控」页可热改 |
+| `DUMATE_AUTO_CHECKIN_HOUR` / `_MINUTE` | `9` / `17` | 每日自动签到（搭子；**两个都要设**） |
+| `DUMATE_QODER_CHECKIN_HOUR` / `_MINUTE` | `10` / `15` | Qoder 自动签到（面板开关默认关；取 10:15 避开上游 10:00 日切） |
+| `DUMATE_WORKBUDDY_CHECKIN_HOUR` / `_MINUTE` | `0` / `0` | WorkBuddy 国内版自动签到（默认关；**两个都要设**） |
+| `DUMATE_TRAEWORK_LOGIN_PORT` | `18080` | TRAE OAuth 回环回调端口；被占用时明确报错并退回手动粘贴 |
+| `DUMATE_METRICS_TOKEN` | 未设 | 设了才要求 `/api/admin/metrics` 带 `Bearer <token>` |
+| `DUMATE_DESENSITIZE` / `DUMATE_TOOL_OUTPUT_CAP` | 未设（关） | 出站提示词合规词脱敏 / 超大工具输出截断（都只对搭子路径生效） |
+| `DUMATE_LANGFUSE` / `_URL` / `_KEY` | 未设（关） | 请求埋点导出到 Langfuse（失败吞掉，不影响转发） |
 
-> 完整列表见 [CLAUDE.md](CLAUDE.md)。`DUMATE2API_KEY` 是历史遗留死变量，真实开关是 `DUMATE_REQUIRE_KEY`。
+> 完整列表（近 100 项，含每项的依据与联动关系）见 [CLAUDE.md](CLAUDE.md) 的「环境变量」节。`DUMATE_REQUIRE_KEY` 是已废除的死变量（鉴权恒开），真实开关就是 `DUMATE2API_KEY` 本身。
 
 ## 测试
 
+全部离线用例（单测 + verify 脚本）**不需要任何运行中的服务**：
+
 ```bash
-npm test                                  # 冒烟测试（需网关在线，默认打 9080）
-node test/verify-ccswitch.js              # Codex / Claude / 裸路径 / 模型映射四条链路
-node test/verify-checkin-detail.js        # 签到账本与按月/按年查询（离线）
-node test/verify-qoder-cosy.js            # 签名算法逐字节比对（离线）
-node test/verify-fallback-stream-pipe.js  # 回落路径流式转发（离线）
+pnpm test                                 # 单测：test/*.test.js + test/unit/*.test.js
+pnpm verify                               # 全量回归聚合器：单测 + 全部离线 verify 脚本，全绿才算过
+node test/run-all.js --only qoder         # 只跑名字含 qoder 的 verify 脚本
+node test/run-all.js --live               # 追加需要运行中服务的用例
+pnpm test:smoke                           # 旧 smoke 断言（需网关在线，默认打 9080）
 ```
 
-更多离线验证脚本见 `test/verify-*.js`，改完对应模块先跑它们。
+单点探针与专项（都离线，改对应模块先跑它们）：
+
+```bash
+node test/verify-ccswitch.js              # Codex / Claude / 裸路径 / 模型映射四条链路（需网关在线）
+node test/verify-checkin-detail.js        # 签到账本与按月/按年查询
+node test/verify-qoder-cosy.js            # 签名算法逐字节比对（Go 参考实现向量）
+node test/verify-qoder-throttle.js        # Qoder 限流处置（改 403 口径前必跑）
+node test/verify-workbuddy-repair.js      # WorkBuddy「播报即收尾」修复门
+node test/verify-stream-error-termination.js  # 直连通道失败不能让网关崩溃
+node test/probe-oai.js / probe-anth.js    # 原始 SSE 探针（需网关在线），区分「网关翻译错」和「上游返回错」
+```
+
+> `npm test` / `npm run test:smoke` 同样可用。全量跑偶有因并发负载/环境串扰失败的，**单跑复核——单跑绿就不是回归**。
+
+## 发行
+
+维护者发版：`pnpm release:package` 产出 `release/dumate2api-v<版本>.zip` + `.sha256`（版本取 `package.json`，`--version=` 可覆盖，`--no-deps` 不打包 `playwright-core`）。打 tag 推上来后，`.github/workflows/release.yml` 会装依赖 → 构建前端 → 跑全量离线回归 → 打包 → 建 GitHub Release 并挂资产（已存在同名 Release 时先删再建，可安全重跑）。
+
+脚本会先查 `web/dist` 是否比 `web/src` 新，旧了给警告但不阻断——纯后端发版不必重建前端。
 
 ## 数据与凭证
 
 | 文件 | 内容 | 敏感度 |
 |---|---|---|
-| `keys.json` | API Key，**只存 sha256** | 低 |
+| `keys.json` | API Key（sha256 + 明文，明文供管理端查看复制） | 中 |
 | `web-accounts.json` | 网页账号，**cookie 明文存** | **高** |
-| `*-accounts.json`（qwenwork / traework / qoder） | 直连凭证（含 refresh token） | **高（等同密码）** |
-| `admin-users.json` / `admin.secret` | 管理员口令与会话密钥 | **高** |
+| `*-accounts.json`（qwenwork / traework / qoder / workbuddy） | 直连凭证（含 refresh token） | **高（等同密码）** |
+| `admin-users.json` / `admin.secret` | 管理员口令（scrypt）与会话密钥 | **高** |
+| `*-trash.json` | 五通道回收站（凭据原样保留，30 天可恢复） | **高** |
+| `requests.jsonl` / `activity.jsonl` / `*-credits.jsonl` | 埋点、操作记录、积分归因 | 低（含调用来源 IP/UA，可在通道风控页关闭记录） |
 
-> `data/` 已在 `.gitignore`。**不要提交，不要放进任何备份镜像**——凭证被复制走是直接可用的。
+> `data/` 已在 `.gitignore`。**不要提交，不要放进任何备份镜像**——凭证被复制走是直接可用的。凭证文件创建时自动收紧权限（POSIX 0600 / Windows ACL），但这不替代「不要外传」的纪律。管理端「数据管理」页导出备份默认脱敏，含凭据需显式确认。
 
 ## 许可证
 
@@ -175,4 +322,4 @@ node test/verify-fallback-stream-pipe.js  # 回落路径流式转发（离线）
 
 ---
 
-**免责声明**：本项目是独立的第三方开源项目，与百度 / 阿里（千问办公、Qoder）/ 字节（TRAE）及 Anthropic / OpenAI / Google 等主体无隶属、合作或背书关系。它通过协议适配与本地客户端互操作，**不破解、不绕过任何付费墙或授权机制**，**不分发任何上游二进制资产**，也**不上传任何数据**——凭证与日志只存本机。积分自动化可能违反上游服务条款并导致账号受限，后果自负。本项目按「现状」提供，不附带任何担保。
+**免责声明**：本项目是独立的第三方开源项目，与百度 / 阿里（千问办公、Qoder）/ 字节（TRAE）/ 腾讯（WorkBuddy）及 Anthropic / OpenAI / Google 等主体无隶属、合作或背书关系。它通过协议适配与本地客户端互操作，**不破解、不绕过任何付费墙或授权机制**，**不分发任何上游二进制资产**，也**不上传任何数据**——凭证与日志只存本机。积分自动化可能违反上游服务条款并导致账号受限，后果自负。本项目按「现状」提供，不附带任何担保。

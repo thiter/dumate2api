@@ -2,11 +2,13 @@
   <div class="page">
     <PageHeader title="账号管理" :sub="subText">
       <template #actions>
-        <a-button size="small" class="ghost-btn" :loading="phoneLoading" @click="refreshPhone">
+        <a-button v-if="!readonly" size="small" class="ghost-btn" :loading="phoneLoading" @click="refreshPhone">
           补手机号
         </a-button>
+        <TrashButton channel="qwenwork" @restored="load" />
         <a-button size="small" class="ghost-btn" :loading="loading" @click="load">刷新</a-button>
-        <a-button type="primary" size="small" @click="openLogin">添加账号</a-button>
+        <AccountTransferCard v-if="!readonly" @imported="load" />
+        <a-button v-if="!readonly" type="primary" size="small" @click="openLogin">添加账号</a-button>
       </template>
     </PageHeader>
 
@@ -38,7 +40,7 @@
       :message="err"
     />
 
-    <a-card :bordered="false" class="mt-4">
+    <a-card :bordered="false">
       <div class="flex items-center justify-between mb-3">
         <div>
           <span class="section-title">账号列表</span>
@@ -55,7 +57,7 @@
       <a-skeleton v-if="loading && !rows.length" active :paragraph="{ rows: 4 }" />
 
       <a-row v-else :gutter="[16, 16]">
-        <a-col v-for="a in rows" :key="a.id" :span="12" :xs="24" :sm="12">
+        <a-col v-for="a in sortedRows" :key="a.id" :span="12" :xs="24" :sm="12">
           <a-card size="small" :bordered="true" class="h-full">
             <div class="flex items-start justify-between">
               <div class="min-w-0">
@@ -75,8 +77,15 @@
               <a-switch
                 size="small"
                 :checked="a.enabled"
+                :disabled="readonly"
                 @change="(v: boolean) => toggle(a, v)"
               />
+            </div>
+
+            <!-- 临期角标（批次二十一）：expiring-snapshot 的 FEFO 判据透出。
+                 千问窗口 30 天（上游 expiring_soon 兜底）；陈旧不显示 -->
+            <div v-if="entryOf(a.id)" class="mt-2">
+              <ExpiringTag :entry="entryOf(a.id)" :fresh="expFresh" :preferred="preferredOf(a.id)" :window-days="expWindow" />
             </div>
 
             <a-alert
@@ -129,6 +138,7 @@
 
             <div class="mt-3 flex flex-wrap gap-1">
               <a-button
+                v-if="!readonly"
                 size="small"
                 :disabled="a.active"
                 :loading="busy[a.id]"
@@ -136,7 +146,10 @@
               >
                 {{ a.active ? '已是主账号' : '设为主账号' }}
               </a-button>
-              <a-button size="small" danger :loading="busy[a.id]" @click="remove(a)">删除</a-button>
+              <!-- 软删但五通道统一要有确认：这是唯一没确认的通道（2026-11-30 补） -->
+              <a-popconfirm v-if="!readonly" title="删除并移入回收站（30 天内可恢复）？" @confirm="remove(a)">
+                <a-button size="small" danger :loading="busy[a.id]">删除</a-button>
+              </a-popconfirm>
             </div>
 
             <div class="mt-2 text-xs text-slate-400">
@@ -247,15 +260,32 @@
 import { computed, onMounted, reactive, ref, watch, onUnmounted } from 'vue'
 import { App } from 'ant-design-vue'
 import PageHeader from '@/components/PageHeader.vue'
+import { fmtQw } from '@/utils/format'
+import TrashButton from '@/components/TrashButton.vue'
+import AccountTransferCard from '@/components/AccountTransferCard.vue'
 import { channelStore, isQwenwork } from '@/stores/channel'
+import { isAdmin } from '@/stores/auth'
 import { qwenworkApi } from '@/api/qwenwork'
 import type { QwAccount, QwLoginPoll } from '@/api/qwenwork'
 import { lastErrorFresh, errorWhen } from '@/utils/lastError'
+import ExpiringTag from '@/components/ExpiringTag.vue'
+import { useExpiring } from '@/utils/expiringBadge'
+import { fmtTime } from '@/utils/format'
+
+// 时间戳格式化统一走 utils/format（原 dateText 与它同口径，24 小时制）
+const dateText = fmtTime
 
 // message 走 App.useApp() 的实例（App.vue 已包 <a-app>），静态 import 拿不到上下文
 const { message } = App.useApp()
 
+// viewer 只读：写按钮藏/禁（服务端本就 403）
+const readonly = computed(() => !isAdmin.value)
+
 const rows = ref<QwAccount[]>([])
+
+// 临期角标（批次二十一）：快照通道之一；按紧迫度把临期账号排到列表前面
+const { entryOf, preferredOf, loadExpiring, reorder, expFresh, expWindow } = useExpiring('qwenwork')
+const sortedRows = computed(() => reorder(rows.value, (x) => x.id))
 const err = ref('')
 const loading = ref(false)
 const phoneLoading = ref(false)
@@ -281,12 +311,12 @@ const subText = computed(() => {
 const enabledCount = computed(() => rows.value.filter((a) => a.enabled).length)
 const waitedText = computed(() => `${Math.round(waitedMs.value / 1000)} 秒`)
 
+// 千问积分 0.0025 级，toFixed(2) 会全部显示成 0——走 format.ts 的 4 位口径
 function fmt(v: number | null | undefined) {
-  if (v == null) return '—'
-  return Number(v).toFixed(2)
+  return fmtQw(v)
 }
 
-const dateText = (ts: number) => new Date(ts).toLocaleString('zh-CN', { hour12: false })
+
 
 // lastError 只在换票/请求成功时才清空，会停在旧错误上。新鲜度判定收敛到
 // utils/lastError.ts（无时间戳的旧数据一律当陈旧，不当成当前故障）：
@@ -298,17 +328,22 @@ function tokenExpired(a: QwAccount) {
   return !!a.tokenExpiresAt && Date.now() >= a.tokenExpiresAt
 }
 
+let loadSeq = 0
 async function load() {
+  const seq = ++loadSeq
   loading.value = true
+  loadExpiring() // 独立数据源（临期快照），不阻塞账号列表；响应后角标与排序自动更新
   try {
     const { data } = await qwenworkApi.accounts()
+    if (seq !== loadSeq) return
     rows.value = data.accounts || []
     err.value = data.count ? '' : (data.error || '没有千问账号')
   } catch (e: any) {
+    if (seq !== loadSeq) return
     rows.value = []
     err.value = e?.response?.data?.error || e?.message || '读取千问账号失败'
   } finally {
-    loading.value = false
+    if (seq === loadSeq) loading.value = false
   }
 }
 
@@ -366,7 +401,7 @@ async function remove(a: QwAccount) {
   busy[a.id] = true
   try {
     await qwenworkApi.removeAccount(a.id)
-    message.success('已删除')
+    message.success('已移入回收站（30 天内可恢复）')
     await load()
   } catch (e: any) {
     message.error(e?.response?.data?.error || '删除失败')

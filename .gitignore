@@ -64,5 +64,8 @@ skill-categories.json
 # .workbuddy/memory/ 是本机工作日志与项目约定（含个人偏好），不入库
 .workbuddy/
 
+# --- 发行打包产物（scripts/package-release.js 生成，随 Release 上传）---
+release/
+
 # --- Archify 生成的图（本地产物，单文件 HTML，不属项目资产）---
 .archify/

@@ -1,0 +1,113 @@
+# Changelog
+
+本项目的显著改动都记在这里。格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)。
+
+> 2026-11 之前各落地批次的完整实测记录（依据、验证命令、踩坑细节）在
+> [docs/LANDING-ARCHIVE-2026-11.md](docs/LANDING-ARCHIVE-2026-11.md)，
+> 按日期命名的 `CHANGES-*.md` 为当时的单次会话存档，不再逐条搬进本文件。
+
+## [Unreleased]
+
+## [2.1.0] - 2026-12-02
+
+> 自 2.0.0 起 85 个提交：全平台运行、WorkBuddy 通道大幅补全、管理端十四个落地批次、
+> 前端一轮系统性打磨，以及**发行包**（本版起 Release 附 `dumate2api-v<版本>.zip`）。
+
+### Added
+
+- **发行包**：`pnpm release:package`（`scripts/package-release.js`，零依赖）产出
+  `release/dumate2api-v<版本>.zip` + `.sha256`——内含 `src/`、已构建的 `web/dist/`、
+  启动脚本、`docs/` 与唯一运行期依赖 `playwright-core`，解压即跑（只需 Node 18+）。
+  推送 `v*` tag 时 `.github/workflows/release.yml` 自动构建、跑全量离线回归并创建 Release。
+  - `src/admin/logarchive.js` 的 `buildZip` 补 POSIX 可执行位（`mode` 可选字段），
+    保证 `start.sh` 解压后仍带 `+x`；日志导出路径行为不变（新增单测锁定）。
+- **macOS / Linux 全平台运行**（`feat(platform)`）：网关与四条直连通道纯 Node 可用，
+  仓库带 `start.sh` / `stop.sh` / `restart.sh`；管理端登录器在 WSL 下走 CDP 桥接，
+  用 Windows 宿主 Edge 完成搭子账号自动登录。
+- **WorkBuddy 通道补全**：音频 TTS + ASR 双端点、agenttool 搜索/抓取 + embeddings、
+  6004 模型额度窗口探针、打卡候选模型序列（免费优先 + 预算 + 退避）、
+  模型规则按账号 deny/allow、成长任务补领、GitHub 融合批批次二~七。
+- **管理端十四个落地批次**：备份分区表（导出/预览/导入）、账号回收站（30 天可恢复）、
+  存储管理、运行日志三频道内存环 + 每日 JSONL 归档 + ZIP 导出、用量页 CSV/Top10 +
+  积分账单预热缓存、账号卡临期角标、`channels.def.json` 通道能力声明单一事实、
+  余额趋势视图、侧栏平铺与五组页面合并为 tab、余额趋势观测闭环 + 全通道额度行跳转。
+- **Qoder**：HungerG 活动模型（`hmodel` key 实锤、双区提供、免费窗口治理）、
+  GitHub Qoder 融合批 + 四通道凭证退场口径。
+- **千问**：融合 GitHub 调研与 MaaS 直连链路。
+- **跨通道账号导入 / 导出**（`account-transfer`）。
+- **长度截断无缝续写**（`feat(pool)`）：`finish_reason=length` 且纯文本时同账号补发，
+  帧接进同一条 SSE（`DUMATE_CONTINUE_RETRY` / `DUMATE_CONTINUE_MAX`）。
+- **前端系统性打磨**：`LabSelect` 全站可访问控件名、表格 `scope="col"`、
+  开关/数值框 `aria-label`、请求日志内层 tab 进 URL、积分页三张账号表数值列排序、
+  长表粘性表头、`manualChunks` 拆分（入口块 1.6MB → 业务改动只重下小块）、
+  余额趋势视图、图搜裂图降级、标签页标题跟随路由。
+
+### Fixed
+
+- **前端一轮巡检**（数十项）：LabSelect 事件丢失、空态说谎、竞态覆盖、
+  窄屏溢出、切通道后图表空白（echarts 实例失联）、写操作静默失败、
+  浅色主题对比度、深色状态色重映射、请求日志长端点撑高行高等。
+- **WorkBuddy**：月度刷新池不再算临期作废包，FEFO 同时过滤已用完包。
+- **搭子**：桌面链路使用发现端口转发（issue #8）。
+- **测试**：`verify-channel.js` 在干净检出（CI）下自动播种合成数据——
+  原先依赖本机 `data/requests.jsonl`，空集会让断言必挂；
+  修两个跨日/过期导致的时间依赖失败；`windowprobe` 测试墙钟改相对时刻。
+
+### Changed
+
+- 搭子「手动粘贴 cookie」的引导文案改准：原先写「全选复制所有 cookie」——
+  DevTools 的 Cookie 表格不支持多选，且 `BDUSS` 是 HttpOnly 拿不到。
+  改为「Network 面板找 Request Headers 的 Cookie 行」。
+
+## [2.0.0] - 2026-11-23
+
+> 破坏性版本：端口统一为 9080/9081、`stable/` 快照机制退役。
+> 升级前请确认启动脚本、托盘快捷方式与任何写死 9082/9083 的客户端配置已更新。
+
+### Added
+
+- **Docker 部署**：新增 `Dockerfile`（两阶段构建：pnpm 前端构建 → `node:22-alpine` 运行时）、
+  `docker-compose.yml`、`docker/entrypoint.sh`、`.dockerignore`。
+  - 单容器双进程（网关 + 管理端）——管理端查网关状态硬编码 `127.0.0.1`，拆成两个容器读不到网关。
+  - 运行时只装 `playwright-core`：管理端启动链顶层 require 它（`admin/routes/accounts.js` →
+    `login-browser.js`），缺了管理端起不来；它不下载 Chromium，容器内可正常安装。
+  - 端口默认只绑宿主回环；数据落在 named volume `dumate2api-data`；`TZ=Asia/Shanghai`（签到排程按北京时间）。
+  - 容器内不可用：Windows 桌面后端链路、搭子「浏览器登录」抓 cookie（改用粘贴 cookie）。
+- **README**：新增「Docker 部署」章节；补全 WorkBuddy 第五通道的描述（双区域账号池、
+  浏览器授权登录、签到仅国内版、风控连坐、国内 CLI 不实时扣套餐）。
+
+### Changed
+
+- **端口统一（破坏性）**：取消「稳定 9080 / 开发 9082」双轨，全仓库只剩一套默认值——
+  网关 `9080` / 管理端 `9081`。`npm start`、`npm run admin`、`start.bat`、`start-dev.bat`
+  与托盘启动器全部指向同一套端口与同一份 `src/`。
+  - `start-dev.bat` 不再设 `DUMATE2API_PORT=9082` / `DUMATE_ADMIN_PORT=9083` /
+    `DUMATE_ADMIN_GATEWAY_PORT=9082`；管理端默认即读 9080，无需任何 env。
+  - 托盘启动器 `launcher/dumate2api-tray.ps1` 同步端口，并移除整套「启动/停止 9080 稳定版」按钮与函数。
+  - 并行跑第二个实例时仍可用 `DUMATE2API_PORT` / `DUMATE_ADMIN_PORT` / `DUMATE_ADMIN_GATEWAY_PORT` 显式错开。
+
+### Removed
+
+- **`stable/` 冻结快照退役（破坏性）**：删除 `stable/`（106 文件）——它已落后主目录 133 个文件、
+  且不含管理端，无法独立成一套服务。同步删除 `scripts/snapshot-closure.js` 与
+  `docs/STABLE-SNAPSHOT.md`，发布流程随之取消。
+  - `src/service-identity.js` 的 `-stable` 后缀判定保留（恒为 false，不破坏旧调用点），
+    注释标注为历史遗留；`DUMATE_ROLE` 仍可显式指定任意 role。
+  - 历史归档文档（`LANDING-ARCHIVE`、`GITHUB-*`、`FUSION-*` 等）保留原文，仅两份活指导文档
+    （`LANDING-2026-11-16.md`、`DEV-CHECKLIST-2026-11-04.md`）加了退役横幅。
+
+### Fixed
+
+- `src/keepalive.js`：`require('../channel-pool')` 从 `src/` 出发会指向仓库根（路径错误），改为 `'./channel-pool'`。
+- `test/integration.test.js`：桩补 `hasFunctionTools`，修复「播报即收尾」接线后该用例的 `TypeError`。
+- `test/pool.test.js`：轮询用例显式钉住 `pickMode: 'rr'` 与 `pickGapMs: 0`，避免默认加权抽签与
+  防撞号窗口让断言只在随机碰巧时通过。
+
+## [1.1.0] - 2026-11（历史）
+
+五通道（搭子 / 千问办公 / TRAE Work / Qoder / WorkBuddy）+ 三协议网关，逐批落地记录见
+[docs/LANDING-ARCHIVE-2026-11.md](docs/LANDING-ARCHIVE-2026-11.md)。
+
+[Unreleased]: https://github.com/wearetheone777/dumate2api/compare/v2.1.0...HEAD
+[2.1.0]: https://github.com/wearetheone777/dumate2api/releases/tag/v2.1.0
+[2.0.0]: https://github.com/wearetheone777/dumate2api/releases/tag/v2.0.0

@@ -14,26 +14,28 @@
       <template #actions>
         <!-- 通道跟随顶栏的全局切换，不另设选择器 -->
         <a-tag :color="isDirect ? 'cyan' : 'blue'" class="mr-1">{{ chLabel }}</a-tag>
-        <a-select
+        <LabSelect
           v-if="tab === 'gateway'"
+          label="状态筛选"
           v-model:value="filterStatus"
           size="small"
           style="width: 100px"
           :options="statusOptions"
         />
-        <a-select
+        <LabSelect
           v-else
+          label="账号筛选"
           v-model:value="filterAccount"
           size="small"
           style="width: 130px"
           :options="accountFilterOptions"
         />
-        <a-select v-model:value="days" size="small" style="width: 110px" :options="dayOptions" />
+        <LabSelect label="时间范围" v-model:value="days" size="small" style="width: 110px" :options="dayOptions" />
         <a-button
           size="small"
           class="ghost-btn"
           :loading="tab === 'gateway' ? loading : pointsLoading"
-          @click="load"
+          @click="refresh"
         >
           刷新
         </a-button>
@@ -47,12 +49,15 @@
     </a-tabs>
 
     <a-card v-if="tab === 'gateway'" :bordered="false">
+      <a-alert v-if="loadError" type="error" show-icon :message="loadError" class="mb-3" />
       <a-table
         size="small"
         :data-source="data?.rows ?? []"
+        :locale="{ emptyText: reqlogsEmpty }"
         :columns="columns"
         row-key="ts"
         :scroll="{ x: 1180 }"
+        :sticky="{ offsetHeader: 58 }"
         :pagination="pagination"
         :loading="loading"
         :custom-row="customRow"
@@ -63,8 +68,10 @@
             <span class="text-xs">{{ fmtTime(record.ts) }}</span>
           </template>
           <template v-else-if="column.key === 'path'">
-            <span class="font-mono text-xs">{{ record.path }}</span>
-            <a-tag v-if="record.stream" color="blue" class="ml-1">流式</a-tag>
+            <!-- 端点带 query string 时可能很长：tooltip 暴露全文，单行省略不折行 -->
+            <a-tooltip :title="record.path">
+              <span class="font-mono text-xs block truncate">{{ record.path }}</span>
+            </a-tooltip>
           </template>
           <template v-else-if="column.key === 'channel'">
             <!-- 历史记录没有 channel 字段（分通道之前产生的），如实显示「—」
@@ -80,7 +87,9 @@
             </a-tooltip>
           </template>
           <template v-else-if="column.key === 'model'">
-            <div class="text-xs">{{ record.model || '—' }}</div>
+            <a-tooltip :title="record.model || '—'">
+              <div class="text-xs truncate">{{ record.model || '—' }}</div>
+            </a-tooltip>
             <div v-if="record.mapped_model && record.mapped_model !== record.model" class="text-xs text-slate-500">
               → {{ record.mapped_model }}
             </div>
@@ -103,6 +112,9 @@
           </template>
           <template v-else-if="column.key === 'status'">
             <a-tag :color="statusColor(record.status)">{{ record.status || '中断' }}</a-tag>
+            <!-- 流式标记放状态列：原来挤在路径列里，路径折行时 tag 掉到第二行，
+                 行高参差（实测整页一多半行都高出一截） -->
+            <a-tag v-if="record.stream" color="blue" class="ml-1">流式</a-tag>
           </template>
           <template v-else-if="column.key === 'ms'">
             <span class="num text-xs">{{ fmtMs(record.ms) }}</span>
@@ -193,7 +205,20 @@
         :description="points?.note || '两者不是一一对应：一次转发可能拆成多笔扣费。'"
       />
       <div v-if="points?.accounts?.length" class="mb-3 flex flex-wrap gap-2">
-        <a-tag v-for="a in points.accounts" :key="a.id" :color="a.ok ? 'blue' : 'red'">
+        <!-- 小计签可点击：只看该账号（再点一次取消）。此前是纯文本，
+             要按账号过滤得先回到顶部下拉——两个入口做同一件事 -->
+        <a-tag
+          v-for="a in points.accounts"
+          :key="a.id"
+          class="cursor-pointer select-none"
+          :color="a.ok ? (filterAccount === a.id ? 'geekblue' : 'blue') : 'red'"
+          :role="a.ok ? 'button' : undefined"
+          :tabindex="a.ok ? 0 : undefined"
+          :title="a.ok ? (filterAccount === a.id ? '点击取消过滤' : '点击只看该账号') : undefined"
+          @click="a.ok && togglePointsAccount(a.id)"
+          @keydown.enter.prevent="a.ok && togglePointsAccount(a.id)"
+          @keydown.space.prevent="a.ok && togglePointsAccount(a.id)"
+        >
           {{ a.name }}
           <template v-if="a.ok">：{{ fmtNum(a.consumed_points ?? 0) }} 积分 / {{ a.total_count ?? 0 }} 笔</template>
           <template v-else>：{{ a.error }}</template>
@@ -203,12 +228,14 @@
         全部账号时每个账号各显示最新 {{ pointsPageSize }} 条（合计 {{ points?.total ?? 0 }} 笔）；
         要看更早的记录请选定某个账号再翻页。
       </div>
+      <a-alert v-if="pointsError" type="error" show-icon :message="pointsError" class="mb-3" />
       <a-table
         size="small"
         :data-source="points?.rows ?? []"
         :columns="pointsColumns"
         row-key="rowKey"
         :scroll="{ x: 640 }"
+        :sticky="{ offsetHeader: 58 }"
         :pagination="pointsPagination"
         :loading="pointsLoading"
         @change="onPointsTableChange"
@@ -253,8 +280,13 @@
             >
               <a-tag :color="attemptColor(a.outcome)" class="shrink-0">{{ attemptLabel(a.outcome) }}</a-tag>
               <span class="font-mono text-slate-500">+{{ a.at }}ms</span>
-              <span class="text-slate-300">{{ a.account || '—' }}</span>
+              <span class="text-slate-500">{{ a.account || '—' }}</span>
               <span class="text-slate-400 break-all">{{ a.reason || '' }}</span>
+              <!-- P1-3：失败阶段（我们判定的「错在哪一步」）与上游码分开显示。
+                   阶段先看，再看码——码是上游给的，阶段是我们定的。 -->
+              <a-tag v-if="a.stage" color="red" class="shrink-0">{{ stageLabel(a.stage) }}</a-tag>
+              <span v-if="a.upstreamCode" class="text-slate-500">码 {{ a.upstreamCode }}</span>
+              <span v-if="a.upstreamRequestId" class="text-slate-500 font-mono">req {{ a.upstreamRequestId }}</span>
               <span v-if="a.ms != null" class="text-slate-500">耗时 {{ a.ms }}ms</span>
             </div>
           </div>
@@ -265,7 +297,7 @@
              大小在上游手里，我们不假装量得出来。 -->
         <div v-if="detail.image_count" class="mb-4">
           <div class="text-xs text-slate-400 mb-1">内联图片</div>
-          <div class="text-xs text-slate-300">
+          <div class="text-xs text-slate-500">
             共 {{ detail.image_count }} 张 · 内联 {{ detail.image_inline || 0 }} 张
             <span class="font-mono">（{{ fmtBytes(detail.image_bytes) }}）</span>
             · 单张最大 <span class="font-mono">{{ fmtBytes(detail.image_max_bytes) }}</span>
@@ -288,6 +320,13 @@
 
           <div class="detail-label">映射模型</div>
           <div class="detail-value font-mono text-xs">{{ detail.mapped_model || '—' }}</div>
+
+          <!-- 上游指纹（P1-3）：Qoder 的响应 model 恒为 auto，只有
+               system_fingerprint 能区分真实后端。它是哈希不是名字，如实标「指纹」。 -->
+          <template v-if="detail.upstream_fingerprint">
+            <div class="detail-label">上游指纹</div>
+            <div class="detail-value font-mono text-xs">{{ detail.upstream_fingerprint }}</div>
+          </template>
 
           <!-- 会话粘性键（P2-11）：回答「这条会话是不是一直用同一个号」。
                放在通道/账号上方——它解释的是账号那一列为什么会变。 -->
@@ -460,7 +499,7 @@
           <div class="detail-value">
             <template v-if="detail.upstream === 'web'">
               <a-tag color="geekblue">网页凭证</a-tag>
-              <span class="text-xs text-slate-400 ml-1">（9084 / 测试台，多账号轮询）</span>
+              <span class="text-xs text-slate-400 ml-1">（主网关按池轮询）</span>
             </template>
             <template v-else-if="detail.upstream">
               <a-tag>{{ detail.upstream }}</a-tag>
@@ -487,23 +526,41 @@ import { computed, onMounted, ref, watch } from 'vue'
 import PageHeader from '@/components/PageHeader.vue'
 import client from '@/api/client'
 import { channelStore, CHANNELS, isDirectChannel, channelParam } from '@/stores/channel'
-import { regionParam } from '@/stores/region'
+import { regionParam, regionStore } from '@/stores/region'
 import type { ReqLogRow, ReqLogsData, PointsRecord, PointsRecordsData } from '@/api/reqlogs'
 import { useAutoRefresh } from '@/stores/ui'
+import { App } from 'ant-design-vue'
+import { useTabQuery } from '@/utils/useTabQuery'
+import LabSelect from '@/components/LabSelect.vue'
+import { quietError, clearQuietError } from '@/utils/quietToast'
+import { fmtInt } from '@/utils/format'
+import { fmtTime, fmtMs, fmtQw } from '@/utils/format'
+
+const { message } = App.useApp()
 
 const data = ref<ReqLogsData | null>(null)
 const loading = ref(false)
+/** load() 原来没有 catch：失败变成游离 rejection 只留 console，表格停在旧数据。
+    现在顶横幅明示失败原因，自动刷新连续失败时 toast 只弹第一次 */
+const loadError = ref('')
 const days = ref(7)
 const filterStatus = ref('all')
 const page = ref(1)
 const pageSize = 50
 
-const tab = ref<'gateway' | 'points'>('gateway')
+// 内层 tab 也进 URL（参数 sub）：原来只是本地 ref，刷新回到「网关请求」、
+// 无法深链。键名与外层的 tab 不同，两个 tab 组才不会互相覆盖。
+const tab = useTabQuery(['gateway', 'points'], 'sub')
 const points = ref<PointsRecordsData | null>(null)
 const pointsLoading = ref(false)
+const pointsError = ref('')
 const pointsPage = ref(1)
 const pointsPageSize = 50
 const filterAccount = ref<number | null>(null)
+/** 小计签点击：只看该账号 / 再点取消（watch(days, filterAccount) 会自动重拉） */
+function togglePointsAccount(id: number) {
+  filterAccount.value = filterAccount.value === id ? null : id
+}
 
 const detail = ref<ReqLogRow | null>(null)
 
@@ -528,6 +585,12 @@ function attemptLabel(outcome: string) {
     picked: '选中', ok: '成功', error: '失败', skip: '跳过', failover: '跨区',
   } as Record<string, string>)[outcome] || outcome
 }
+/** 失败阶段（P1-3）：我们判定的「错在哪一步」，与上游给的码分开展示 */
+function stageLabel(stage: string) {
+  return ({
+    auth: '凭证', throttle: '限流', quota: '额度', network: '网络', model: '模型', http: '上游',
+  } as Record<string, string>)[stage] || stage
+}
 const detailOpen = ref(false)
 
 // 当前通道。网关请求按通道在**服务端**过滤；「积分消费明细」是搭子上游的
@@ -540,6 +603,13 @@ const statusOptions = [
   { label: '仅成功', value: 'ok' },
   { label: '仅失败', value: 'err' },
 ]
+/** 空态区分「筛选太窄」和「真没日志」——两种情况用户该做的动作不同 */
+const reqlogsEmpty = computed(() => {
+  if (filterStatus.value !== 'all') {
+    return `状态筛选「${filterStatus.value === 'ok' ? '仅成功' : '仅失败'}」下没有日志——切回「全部状态」或加大天数再看`
+  }
+  return '所选天数内没有请求日志（记录按天滚动保留）'
+})
 const dayOptions = [
   { label: '近 24 小时', value: 1 },
   { label: '近 7 天', value: 7 },
@@ -548,19 +618,20 @@ const dayOptions = [
 ]
 
 const columns = [
-  { title: '时间', key: 'ts', width: '13%' },
-  { title: '路径', key: 'path', width: '13%' },
-  { title: '通道', key: 'channel', width: '7%' },
-  { title: '模型', key: 'model', width: '12%' },
+  { title: '时间', key: 'ts', width: '12%', sorter: (a: any, b: any) => new Date(a.ts).getTime() - new Date(b.ts).getTime(), defaultSortOrder: 'descend' },
+  { title: '路径', key: 'path', width: '14%' },
+  { title: '通道', key: 'channel', width: '6%' },
+  { title: '模型', key: 'model', width: '11%' },
   // 这条请求实际用了哪个上游账号。搭子/千问是当前登录的那个，
   // TRAE 是多账号池里轮询选中的那个——由 provider 上报，不是猜的
-  { title: '账号', key: 'account', width: '11%' },
-  { title: '状态', key: 'status', width: '6%' },
-  { title: '耗时', key: 'ms', width: '9%' },
-  { title: 'Token（总/入/出）', key: 'tokens', width: '11%' },
-  { title: '扣费', key: 'points', width: '8%' },
-  { title: '调用方', key: 'client', width: '10%' },
-  { title: 'IP', key: 'ip', width: '8%' },
+  { title: '账号', key: 'account', width: '10%' },
+  // 状态列带「流式」标记（从路径列挪来），宽度给足
+  { title: '状态', key: 'status', width: '10%' },
+  { title: '耗时', key: 'ms', width: '8%', sorter: (a: any, b: any) => (a.ms || 0) - (b.ms || 0) },
+  { title: 'Token（总/入/出）', key: 'tokens', width: '10%', sorter: (a: any, b: any) => (a.total_tokens || 0) - (b.total_tokens || 0) },
+  { title: '扣费', key: 'points', width: '7%' },
+  { title: '调用方', key: 'client', width: '7%' },
+  { title: 'IP', key: 'ip', width: '5%' },
 ]
 
 // 上游消费明细的列。上游只给「时间 + 金额 + 包 ID」，
@@ -604,15 +675,9 @@ const pagination = computed(() => ({
   showTotal: (t: number) => `共 ${t} 条`,
 }))
 
-const fmtTime = (ts: number) => new Date(ts).toLocaleString('zh-CN', { hour12: false })
-const fmtNum = (n: number) => (n || 0).toLocaleString('zh-CN')
-// 千问积分保留 4 位：实测单次消耗 0.0025，按 2 位显示会变成 0
-const fmtQw = (n: number | null | undefined) =>
-  n == null ? '—' : Number(n).toLocaleString('zh-CN', { maximumFractionDigits: 4 })
+const fmtNum = (n: number) => fmtInt(n || 0)
 // 千问不再区分扣费池：上游停发每日免费额度后只剩付费池一个来源，
 // 「每日免费 / 付费」两栏恒为 0 与全额。
-const fmtMs = (ms: number | null | undefined) =>
-  typeof ms !== 'number' ? '—' : ms >= 1000 ? `${(ms / 1000).toFixed(2)}s` : `${ms}ms`
 const compact = (n: number) => (n >= 10000 ? `${(n / 1000).toFixed(1)}k` : String(n ?? 0))
 
 function uaShort(ua?: string) {
@@ -648,7 +713,19 @@ function onTableChange(p: { current: number }) {
   load()
 }
 
+// 竞态守卫：筛选/通道/区域/翻页/自动刷新五处触发，慢响应晚到会覆盖新条件。
+// 消费明细是独立接口，与主列表各领各的序号（共用一个会互相取消）。
+let reqlogSeq = 0
+let pointsSeq = 0
+
+function refresh() {
+  clearQuietError('reqlogs')
+  clearQuietError('reqlogs-points')
+  return load()
+}
+
 async function load() {
+  const seq = ++reqlogSeq
   if (tab.value === 'points') return loadPoints()
   loading.value = true
   try {
@@ -666,13 +743,22 @@ async function load() {
     const r = regionParam()
     if (r) params.set('region', r)
     const { data: d } = await client.get('/reqlogs?' + params.toString())
+    if (seq !== reqlogSeq) return // 旧条件的慢响应，作废
     data.value = d
+    clearQuietError('reqlogs')
+    loadError.value = ''
+  } catch (e: any) {
+    // load() 挂在 useAutoRefresh 上：连续失败只弹第一次 + 顶横幅明示
+    // （原实现没有 catch，失败变成游离 rejection 只留 console）
+    loadError.value = e?.response?.data?.error || '读取请求日志失败'
+    quietError(message.error, 'reqlogs', loadError.value)
   } finally {
     loading.value = false
   }
 }
 
 async function loadPoints() {
+  const seq = ++pointsSeq
   pointsLoading.value = true
   try {
     const params = new URLSearchParams({
@@ -688,7 +774,13 @@ async function loadPoints() {
       ...r,
       rowKey: `${r.account_id}-${r.ts}-${r.points}-${i}`,
     }))
+    if (seq !== pointsSeq) return // 旧条件的慢响应，作废
     points.value = { ...d, rows }
+    clearQuietError('reqlogs-points')
+    pointsError.value = ''
+  } catch (e: any) {
+    pointsError.value = e?.response?.data?.error || '读取积分消费明细失败'
+    quietError(message.error, 'reqlogs-points', pointsError.value)
   } finally {
     pointsLoading.value = false
   }
@@ -705,10 +797,18 @@ function onPointsTableChange(p: { current: number }) {
 }
 
 // 天数或账号筛选变了要重新拉；页码回到第一页，否则会停在越界的空页上
-watch([days, filterAccount], () => {
-  if (tab.value !== 'points') return
-  pointsPage.value = 1
-  loadPoints()
+// 天数/账号/状态任一变化都要重拉（2026-11-30 修：原来 days 只在 points
+// tab 生效、filterStatus 完全没接 watch——网关日志 tab 改「近 24 小时」
+// 或「仅失败」都停留在上一次查询的旧行，实测 29.5h 前的行顶在「近 24
+// 小时」筛选下不动）。days 两个 tab 共用一份 ref，各自回第一页重拉
+watch([days, filterAccount, filterStatus], () => {
+  if (tab.value === 'points') {
+    pointsPage.value = 1
+    loadPoints()
+  } else {
+    page.value = 1
+    load()
+  }
 })
 
 // 切通道：日志要按新通道重拉，并回到第一页——新通道的总条数不同，
@@ -721,6 +821,13 @@ watch(() => channelStore.current, () => {
     load()
     return
   }
+  load()
+})
+
+// 切区域重拉（顶栏统一切换）：qoder/workbuddy/traework 的日志按区域过滤；
+// 区域变更同样会改总条数，一并回第一页
+watch(() => regionStore.current, () => {
+  page.value = 1
   load()
 })
 

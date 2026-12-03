@@ -23,17 +23,17 @@
       <span v-else class="text-slate-400">—</span>
     </a-descriptions-item>
     <a-descriptions-item label="成功率">
-      <span v-if="today?.success_rate != null" class="num">{{ today.success_rate }}%</span>
+      <span v-if="today?.success_rate != null" class="num">{{ rateText(today.success_rate) }}%</span>
       <span v-else class="text-slate-400">—</span>
     </a-descriptions-item>
     <a-descriptions-item label="平均耗时">
-      <span v-if="today?.avg_ms != null" class="num">{{ today.avg_ms }} ms</span>
+      <span v-if="today?.avg_ms != null" class="num">{{ fmtMs(today.avg_ms) }}</span>
       <span v-else class="text-slate-400">—</span>
     </a-descriptions-item>
     <a-descriptions-item label="首字延迟">
       <!-- 老日志没有这个字段，样本数不足时如实显示 —，不拿 0 充数
            （那会把均值拉低并给出错误结论） -->
-      <span v-if="today?.avg_first_token_ms != null" class="num">{{ today.avg_first_token_ms }} ms</span>
+      <span v-if="today?.avg_first_token_ms != null" class="num">{{ fmtMs(today.avg_first_token_ms) }}</span>
       <span v-else class="text-slate-400">—</span>
     </a-descriptions-item>
     <a-descriptions-item label="流式">
@@ -45,8 +45,12 @@
 
 <script setup lang="ts">
 import type { UsageToday } from '@/api/usage'
+import { fmtMs, fmtInt, fmtNum } from '@/utils/format'
 
 defineProps<{ today: UsageToday | null | undefined }>()
 
-const fmt = (n: number) => n.toLocaleString('zh-CN')
+// 整数口径（请求数/流式数不会有小数），空值由 fmtInt 统一出 '—'
+const fmt = fmtInt
+// 百分比是除法产物（99.41176470588224%），一位小数足够读
+const rateText = (n: number) => fmtNum(n, 1)
 </script>

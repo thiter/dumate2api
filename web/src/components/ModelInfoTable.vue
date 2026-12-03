@@ -35,20 +35,25 @@
         </template>
       </div>
       <a-space v-if="channel === 'traework' || hasRate">
-        <a-switch
+        <!-- 小尺寸 a-switch 不渲染 checked-children 文字（CLAUDE.md 纪律），
+             状态写在外部标签上 -->
+        <label
           v-if="channel === 'traework'"
-          v-model:checked="visibleOnly"
-          size="small"
-          checked-children="仅可见"
-          un-checked-children="全部"
-        />
+          class="flex items-center gap-1.5 cursor-pointer"
+          title="开启：只显示对当前账号可见的模型；关闭：显示全部"
+        >
+          <span class="text-xs whitespace-nowrap" :class="visibleOnly ? 'text-cyan-600 dark:text-cyan-400' : 'text-slate-500'">
+            {{ visibleOnly ? '仅可见' : '全部' }}
+          </span>
+          <a-switch v-model:checked="visibleOnly" size="small" />
+        </label>
         <!-- 清缓存重取：换了会员等级 / 新加账号后不必等 TTL 到期 -->
         <a-button v-if="channel === 'traework'" size="small" @click="emit('clear-cache')">
           清缓存重取
         </a-button>
         <!-- 排序：只要有倍率数据就给下拉。早先写死「TRAE / Qoder 才有」，
              结果搭子拿到 22 个实测倍率后反而没法排序（2026-11-15 用户反馈） -->
-        <a-select v-if="hasRate" v-model:value="sort" size="small" style="width: 130px" :options="sortOptions" />
+        <LabSelect v-if="hasRate" label="模型排序方式" v-model:value="sort" size="small" style="width: 130px" :options="sortOptions" />
       </a-space>
     </div>
 
@@ -56,6 +61,12 @@
       size="small"
       :loading="loading"
       :scroll="{ x: 860 }"
+      :sticky="{ offsetHeader: 58 }"
+      :locale="{
+        emptyText: error
+          ? '模型数据读取失败——看上方错误说明'
+          : '该通道还没有模型数据——点右上「刷新」重取',
+      }"
       :pagination="rows.length > 30 ? { pageSize: 30, size: 'small', showSizeChanger: false } : false"
       :data-source="displayRows"
       :columns="columns"
@@ -69,6 +80,13 @@
           <span v-else class="text-xs text-slate-500">—</span>
         </template>
 
+        <template v-else-if="column.key === 'realModel'">
+          <div class="font-mono text-xs">{{ record.backend || '—' }}</div>
+          <!-- 同后端的其他调用名：让人一眼看出「这几个其实是同一个模型」 -->
+          <div v-if="record.alsoKnownAs?.length" class="text-xs text-slate-500 mt-0.5">
+            亦称 {{ record.alsoKnownAs.join(' / ') }}
+          </div>
+        </template>
         <template v-else-if="column.key === 'name'">
           <div class="font-medium">
             {{ record.name }}
@@ -76,6 +94,15 @@
             <a-tag v-if="record.isNew" color="green" class="ml-1">新</a-tag>
             <a-tag v-if="record.isBeta" color="orange" class="ml-1">Beta</a-tag>
             <a-tag v-if="record.visible === false" color="default" class="ml-1">隐藏</a-tag>
+            <!-- P0-2：上游 enable=false 的模型（管理端仍列出，客户端 /v1/models 不给） -->
+            <a-tooltip v-if="record.status === 'disabled'" :title="record.disabledReason || '上游模型表声明 enable=false'">
+              <a-tag color="default" class="ml-1">上游禁用</a-tag>
+            </a-tooltip>
+            <!-- P0-2：第三方清单称已下线、本项目未真机复核。**不删条目**，
+                 灰显提示；显式调用仍会透传给上游自己判 -->
+            <a-tooltip v-else-if="record.retiredCandidate" title="第三方清单称已下线，本项目尚未真机复核；显式调用仍会透传，可用聊天测试台验证">
+              <a-tag color="orange" class="ml-1">疑似下线</a-tag>
+            </a-tooltip>
             <!-- 套餐门槛（P2-11）：只在上游 descriptor 显式声明时显示，
                  不按隐藏状态/模型名猜，也不伪装成风控错误 -->
             <a-tooltip v-if="record.upgradeRequired === true" title="上游模型目录明确标注需要升级套餐">
@@ -245,6 +272,8 @@ import { computed, onMounted, ref, watch } from 'vue'
 import client from '@/api/client'
 import { compactNum } from '@/utils/chartTheme'
 import type { ModelFieldSource, ModelInfoRow } from '@/api/modelinfo'
+import { relTime } from '@/utils/lastError'
+import LabSelect from '@/components/LabSelect.vue'
 
 const props = defineProps<{
   /** 要看哪条通道。缺省跟随当前通道 */
@@ -267,11 +296,10 @@ const props = defineProps<{
 const emit = defineEmits<{ (e: 'clear-cache'): void }>()
 
 /** 缓存年龄说人话：「12 分钟前」比时间戳有用 */
+// ageMs 是「距现在多少毫秒」，relTime 要的是时间戳——换算后再交给共享口径，
+// 免得这里一份、lastError.ts 一份，跨天/长时间文案各说各话。
 function ageText(ms: number) {
-  const m = Math.max(0, Math.round((ms || 0) / 60000))
-  if (m < 1) return '刚刚'
-  if (m < 60) return `${m} 分钟前`
-  return `${Math.round(m / 60)} 小时前`
+  return relTime(Date.now() - Math.max(0, ms || 0)) || '刚刚'
 }
 
 const rows = ref<ModelInfoRow[]>([])
@@ -287,19 +315,28 @@ const sortOptions = [
   { label: '名称', value: 'name' },
 ]
 
-const columns = [
-  { title: '#', key: 'rank', width: '5%' },
-  { title: '模型', key: 'name', width: '22%' },
+const columns = computed(() => [
+  // 列宽合计 = 100%（搭子通道含 rank+realModel 两列时）：原 110%，最后几列被挤压
+  // 排名列只在有倍率数据时出现：rank 是「按实测倍率的排名」，没有倍率的
+  // 行全渲染成空壳（搭子倍率缓存过期时整列死重 5% 宽）。与排序下拉同用
+  // hasRate 信号——下拉出现时列才有意义，两者必须同进退。
+  ...(hasRate.value ? [{ title: '#', key: 'rank', width: '5%' }] : []),
+  { title: '模型', key: 'name', width: '19%' },
+  // 搭子专用：多个模型名常指向同一个后端（model-text / deepseek-v41-flash /
+  // dm-auto-model/*.L0 全是 deepseek-v4.1-flash）。不标出来会让人以为
+  // 「有 20 个不同模型」，实际只有几个真后端。其他通道上游直接给模型表，
+  // 模型名即后端，不需要这一列。
+  ...(props.channel === 'dumate' ? [{ title: '真实后端', key: 'realModel', width: '14%' }] : []),
   // 搭子的数字是**实测积分成本**（积分/千 output token），不是标称倍率；
   // 表头带「（实测）」避免被当成官方价目表。排序下拉见左上角。
-  { title: props.channel === 'dumate' ? '消耗倍率（实测）' : '消耗倍率', key: 'rate', width: '16%' },
+  { title: props.channel === 'dumate' ? '消耗倍率（实测）' : '消耗倍率', key: 'rate', width: '13%' },
   // TRAE 有会员折扣，Qoder 没有——同一列按通道换标题，换成两套组件会各自漂移
-  { title: props.channel === 'qoder' ? '档位属性' : '会员折扣', key: 'discount', width: '14%' },
-  { title: '上下文', key: 'ctx', width: '13%' },
-  { title: '输出上限', key: 'maxtok', width: '11%' },
-  { title: '类型', key: 'cap', width: '9%' },
-  { title: '调用前缀', key: 'prefixed', width: '10%' },
-]
+  { title: props.channel === 'qoder' ? '档位属性' : '会员折扣', key: 'discount', width: '11%' },
+  { title: '上下文', key: 'ctx', width: '11%' },
+  { title: '输出上限', key: 'maxtok', width: '10%' },
+  { title: '类型', key: 'cap', width: '8%' },
+  { title: '调用前缀', key: 'prefixed', width: '9%' },
+])
 
 const rateHint = computed(() =>
   props.channel === 'dumate'

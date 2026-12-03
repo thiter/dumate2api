@@ -34,7 +34,7 @@
               <a-tag v-if="record.isSubagent" class="ml-1">子代理</a-tag>
             </template>
             <template v-else-if="column.key === 'updated'">
-              {{ fmtTime(record.updated) }}
+              <span class="num">{{ fmtTime(record.updated) }}</span>
             </template>
             <template v-else-if="column.key === 'diff'">
               <span v-if="record.summary" class="font-mono text-xs">
@@ -78,7 +78,7 @@
 
       <!-- ============ 项目：多数账号为空数组，空是真实结果 ============ -->
       <a-tab-pane key="projects" :tab="`项目（${projects.length}）`">
-        <a-empty v-if="!projects.length" description="没有项目（空列表是上游真实返回）" />
+        <a-empty v-if="!projects.length" :description="error ? '项目列表读取失败' : '没有项目（空列表是上游真实返回）'" />
         <a-table
           v-else
           size="small"
@@ -97,7 +97,7 @@
 
       <!-- ============ MCP connector：已装 + 官方模板 ============ -->
       <a-tab-pane key="connectors" :tab="`Connector（已装 ${connectors.length} / 模板 ${templates.length}）`">
-        <a-empty v-if="!connectors.length && !templates.length" description="没有 connector 数据" />
+        <a-empty v-if="!connectors.length && !templates.length" :description="error ? 'Connector 数据读取失败' : '没有 connector 数据'" />
         <template v-else>
           <div v-if="connectors.length" class="mb-4">
             <div class="text-sm font-medium mb-2">已安装</div>
@@ -190,10 +190,10 @@
               <span v-else class="text-slate-400">{{ record.name }}</span>
             </template>
             <template v-else-if="column.key === 'size'">
-              {{ record.is_dir ? '—' : fmtSize(record.size) }}
+              <span class="num">{{ record.is_dir ? '—' : fmtSize(record.size) }}</span>
             </template>
             <template v-else-if="column.key === 'mtime'">
-              {{ fmtTime(record.mtime) }}
+              <span class="num">{{ fmtTime(record.mtime) }}</span>
             </template>
           </template>
         </a-table>
@@ -224,6 +224,7 @@ import {
   type DumateTemplatesResp,
   type LocalFileEntry,
 } from '@/api/dumate'
+import { fmtTimeShort, fmtBytes } from '@/utils/format'
 
 // 后端三处查询互相独立（sessions/projects/connectors 各自 pickCookieAccount），
 // 一个失败不影响其余——catch 成空对象，Tab 上显示数量 0 而不是整卡空白。
@@ -251,8 +252,7 @@ const connectorColumns = [
   { title: '服务地址', key: 'serverUrl', ellipsis: true },
 ]
 
-const fmtTime = (ts: number | null) =>
-  ts ? new Date(ts).toLocaleString('zh-CN', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' }) : '—'
+const fmtTime = fmtTimeShort
 
 async function loadAll() {
   loading.value = true
@@ -294,8 +294,7 @@ const localColumns = [
   { title: '修改时间', key: 'mtime', width: 150 },
 ]
 
-const fmtSize = (n: number) =>
-  n >= 1024 * 1024 ? `${(n / 1024 / 1024).toFixed(1)} MB` : n >= 1024 ? `${(n / 1024).toFixed(1)} KB` : `${n} B`
+const fmtSize = fmtBytes
 
 async function openLocalFiles(session: DumateSession) {
   localSession.value = session

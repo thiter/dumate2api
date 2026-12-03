@@ -2,7 +2,7 @@
   <div class="page">
     <PageHeader title="账户管理" sub="管理端多账户：admin 全权限，viewer 只读" />
 
-    <a-alert type="info" show-icon class="mb-3">
+    <a-alert type="info" show-icon>
       <template #message>角色权限</template>
       <template #description>
         <b>admin</b>：全部操作，含查看/复制完整 API key。<b>viewer</b>：只读——
@@ -62,10 +62,11 @@
 
     <!-- 审计日志（admin-only，viewer 会 403）：auth.audit 在 15+ 处埋点，
          此前只有落盘没有读取口。倒序展示 + 动作/操作人筛选。 -->
-    <a-card v-if="isAdmin" :bordered="false" title="审计日志" class="mt-4">
+    <a-card v-if="isAdmin" :bordered="false" title="审计日志">
       <template #extra>
         <a-space>
-          <a-select
+          <LabSelect
+            label="审计动作"
             v-model:value="auditAction"
             size="small"
             allow-clear
@@ -84,6 +85,7 @@
         row-key="__i"
         :loading="auditLoading"
         :pagination="{ pageSize: 15, showSizeChanger: false }"
+        :sticky="{ offsetHeader: 58 }"
       >
         <template #bodyCell="{ column, record }">
           <template v-if="column.key === 'ts'">
@@ -101,7 +103,7 @@
     </a-card>
 
     <!-- 运维动作（admin-only，清单项 11/13/14）：每个写操作都落审计 -->
-    <a-card v-if="isAdmin" :bordered="false" title="运维动作" class="mt-4">
+    <a-card v-if="isAdmin" :bordered="false" title="运维动作">
       <a-alert type="warning" show-icon class="mb-3">
         <template #message>这些是写操作，按下去立即生效</template>
         <template #description>
@@ -111,7 +113,7 @@
       </a-alert>
       <a-descriptions size="small" :column="1" class="max-w-2xl mb-3">
         <a-descriptions-item label="桌面客户端版本">
-          <a-tag color="blue">{{ dupeVersion || '读取中…' }}</a-tag>
+          <a-tag :color="versionErr ? 'red' : 'blue'">{{ dupeVersion || '读取中…' }}</a-tag>
           <span class="text-xs text-slate-400 ml-2">客户端自动升级会改变端点行为，升级后请复核模型探测与端口假设</span>
         </a-descriptions-item>
       </a-descriptions>
@@ -139,13 +141,24 @@
 
     <!-- 热配置开关（livecfg，admin-only 编辑）：保存即时生效（网关按 mtime 重读），
          不需要重启任何进程。viewer 看得到但控件禁用。 -->
-    <a-card :bordered="false" title="运行时开关（热配置）" class="mt-4">
+    <a-card :bordered="false" title="运行时开关（热配置）">
+      <!-- 读取失败必须拦住保存：saveLive 是整包 PUT，失败后表单停在默认值，
+           直接保存会把真实热配置覆盖成默认——宁可禁用也不要静默破坏 -->
+      <a-alert
+        v-if="liveLoadErr"
+        type="error"
+        show-icon
+        class="mb-3"
+        :message="liveLoadErr"
+        description="保存已禁用：当前表单显示的是默认值，不是网关的真实配置。请刷新重试，读到当前值后再改。"
+      />
       <template #extra>
         <a-button
           v-if="isAdmin"
           type="primary"
           size="small"
           :loading="liveSaving"
+          :disabled="!!liveLoadErr"
           @click="saveLive"
         >保存</a-button>
       </template>
@@ -155,11 +168,12 @@
             <div>请求日志记录调用来源</div>
             <div class="text-xs text-slate-400">关闭后请求日志不再记录 ip / ua（请求日志页的来源列将恒为空）</div>
           </div>
-          <a-switch v-model:checked="liveForm.recordClientInfo" :disabled="!isAdmin" />
+          <a-switch aria-label="记录客户端信息" v-model:checked="liveForm.recordClientInfo" :disabled="!isAdmin" />
         </div>
         <div>
           <div>隐藏模型（不进 /v1/models，客户端选不到）</div>
-          <a-select
+          <LabSelect
+            label="隐藏模型"
             v-model:value="liveForm.hiddenModels"
             mode="tags"
             :disabled="!isAdmin"
@@ -169,12 +183,22 @@
           />
           <div class="text-xs text-slate-400 mt-1">只是不对外列出，客户端显式传这些名字仍然可用</div>
         </div>
+        <div>
+          <div>请求日志保留策略（只清归档 .1）</div>
+          <div class="flex items-center gap-2 mt-1">
+            <a-input-number aria-label="请求日志保留天数" v-model:value="liveForm.reqlogRetention.days" :min="0" :disabled="!isAdmin" style="width: 140px" />
+            <span class="text-xs text-slate-400">天（0 = 不限）</span>
+            <a-input-number aria-label="请求日志保留行数" v-model:value="liveForm.reqlogRetention.maxLines" :min="0" :disabled="!isAdmin" style="width: 140px" />
+            <span class="text-xs text-slate-400">行（0 = 不限）</span>
+          </div>
+          <div class="text-xs text-slate-400 mt-1">正在写的 requests.jsonl 永不裁剪；仅超 32MB 轮转后的归档会被清理</div>
+        </div>
         <div class="flex items-center justify-between">
           <div>
             <div>软冷却基数（毫秒）</div>
             <div class="text-xs text-slate-400">0 = 回退内置默认；改的是 429/限流类退避的基数</div>
           </div>
-          <a-input-number v-model:value="liveForm.softCooldownMs" :min="0" :disabled="!isAdmin" style="width: 140px" />
+          <a-input-number aria-label="软冷却基数（毫秒）" v-model:value="liveForm.softCooldownMs" :min="0" :disabled="!isAdmin" style="width: 140px" />
         </div>
       </div>
     </a-card>
@@ -189,7 +213,7 @@
           <a-input-password v-model:value="createForm.password" />
         </a-form-item>
         <a-form-item label="角色" required>
-          <a-select v-model:value="createForm.role" :options="[{ label: '管理员（admin）', value: 'admin' }, { label: '只读（viewer）', value: 'viewer' }]" />
+          <LabSelect label="角色" v-model:value="createForm.role" :options="[{ label: '管理员（admin）', value: 'admin' }, { label: '只读（viewer）', value: 'viewer' }]" />
         </a-form-item>
       </a-form>
     </a-modal>
@@ -208,14 +232,16 @@
 <script setup lang="ts">
 import { computed, onMounted, reactive, ref, watch } from 'vue'
 import { App as AntApp } from 'ant-design-vue'
+import LabSelect from '@/components/LabSelect.vue'
 import PageHeader from '@/components/PageHeader.vue'
 import client from '@/api/client'
 import { auth } from '@/stores/auth'
+import { fmtTimeCompact } from '@/utils/format'
 
 // message 走 App.useApp() 的上下文实例（App.vue 已包 <a-app>）。
 // 不能解构 App 组件对象本身——那是 undefined，调用 message.success()
 // 会 TypeError，把成功路径（关弹窗、刷新列表）整个打断
-const { message } = AntApp.useApp()
+const { message, modal } = AntApp.useApp()
 
 interface AdminUser {
   username: string
@@ -244,12 +270,7 @@ const pwdOpen = ref(false)
 const pwdTarget = ref<AdminUser | null>(null)
 const pwdForm = reactive({ password: '' })
 
-function fmtTime(t?: number) {
-  if (!t) return '—'
-  const d = new Date(t)
-  const p = (n: number) => String(n).padStart(2, '0')
-  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`
-}
+const fmtTime = fmtTimeCompact
 
 async function load() {
   loading.value = true
@@ -344,8 +365,12 @@ const auditColumns = [
 ]
 
 function auditTagColor(action: string) {
+  // 失败/拒绝必须最先判：login_failed 含 login，按「登录=绿」走就变成
+  // 「失败动作满屏绿灯」（实测审计页 5 条 login_failed 全是绿色）。
+  // login 只做全等匹配，不再用前缀正则。
+  if (/failed|error|denied/i.test(action)) return 'red'
   if (/delete|revoke|disable/i.test(action)) return 'red'
-  if (/create|save|enable|login/i.test(action)) return 'green'
+  if (action === 'login' || /create|save|enable/i.test(action)) return 'green'
   return 'blue'
 }
 
@@ -372,13 +397,23 @@ async function loadAudit() {
 
 // ── 热配置开关（livecfg）──
 const liveSaving = ref(false)
-const liveForm = reactive({ recordClientInfo: true, hiddenModels: [] as string[], softCooldownMs: 0 })
+// 热配置读取失败标记：阻止整包保存把真实配置覆盖成默认值
+const liveLoadErr = ref('')
+const liveForm = reactive({
+  recordClientInfo: true, hiddenModels: [] as string[], softCooldownMs: 0,
+  reqlogRetention: { days: 0, maxLines: 0 },
+})
 
 async function loadLive() {
   try {
     const { data } = await client.get('/system/config')
     Object.assign(liveForm, data.config || {})
-  } catch (e) { /* 保持默认 */ }
+    liveLoadErr.value = ''
+  } catch (e: any) {
+    // 不能静默：saveLive 是整包 PUT，表单停在默认值时保存 = 把真实配置
+    // 覆盖成默认。标记失败并禁用保存按钮（模板）。
+    liveLoadErr.value = e?.response?.data?.error || e?.message || '读取热配置失败'
+  }
 }
 
 async function saveLive() {
@@ -395,13 +430,20 @@ async function saveLive() {
 
 // ── 运维动作（清单项 11/13/14）──
 const dupeVersion = ref('')
+// 版本读取失败标记：失败显示「读取失败」并标红，不与「未检出」混淆
+const versionErr = ref(false)
 const opsBusy = reactive({ revive: false, relaunch: false, backup: false, restore: false })
 
 async function loadVersion() {
   try {
     const { data } = await client.get('/system/dumate-version')
     dupeVersion.value = data.version || '未检出'
-  } catch (e) { dupeVersion.value = '未检出' }
+    versionErr.value = false
+  } catch (e) {
+    // 读取失败与「确实没检出」是两回事：标错误态，别让故障被读成结论
+    dupeVersion.value = '读取失败'
+    versionErr.value = true
+  }
 }
 
 async function reviveAll() {
@@ -448,10 +490,29 @@ async function downloadBackup() {
  * 服务端恢复前自动备份当前配置，界面把备份文件名摊出来——这是可回退依据。
  */
 async function restoreBackup(file: File) {
+  let payload: any
+  try {
+    payload = JSON.parse(await file.text())
+  } catch {
+    message.error('文件不是合法 JSON')
+    return false
+  }
+  // 恢复会覆盖本机全部配置文件——与 BackupView 的「预览 → 确认 → 写入」对齐：
+  // 至少给一次明确确认，说清覆盖范围与当前态会被备份
+  const ok = await new Promise<boolean>((resolve) => {
+    modal.confirm({
+      title: '恢复配置备份？',
+      content: '将写入备份中的 model-map / keys / 用户等配置文件，覆盖本机当前值（当前态会先自动备份）。账本本体不在此操作范围内。',
+      okText: '恢复',
+      okType: 'danger',
+      cancelText: '取消',
+      onOk: () => resolve(true),
+      onCancel: () => resolve(false),
+    })
+  })
+  if (!ok) return false
   opsBusy.restore = true
   try {
-    const text = await file.text()
-    const payload = JSON.parse(text)
     const { data } = await client.post('/system/restore', payload)
     message.success(`已恢复 ${data.restored.length} 个配置文件；当前态已备份为 ${data.backup}`)
     await loadLive()

@@ -49,9 +49,28 @@
 而且**响应里的 `model` 字段恒为 `"auto"`**（上游如此），不能据此判断实际模型——
 真正的判据是 `system_fingerprint`（实测 `dmodel` → `a307abda…`、`kmodel_latest` → `fpv0_3f6baf1…`）。
 
-**倍率差 14 倍，开发调试一律用 0.1 档**：`qfmodel`/`qmodel`/`q37fmodel`/`dfmodel`/`gfmodel`。
+**倍率差 14 倍，开发调试一律用 0.1 档**：`qfmodel`/`dfmodel`/`gfmodel`/`mmodel`（2026-11-28 真机复核）。
+`qmodel` / `q37fmodel` 已于同日确证下线（见下段），兜底快照里仍保留但标 `retiredCandidate`。
 实测 5 个 0.1 档请求合计不到 0.01 credits，而 `kmodel_latest`(Kimi-K3) 是 1.4 档。
 倍率从模型表接口的 `price_factor` 读，**不硬编码**。
+
+**模型表真机复核（2026-11-28，cn 两账号 + global 两账号）**：cn 14 条 / global 17 条
+（global 多 `ultimate`/`efficient`/`smodel`/`cmodel` 四个）。三条结论：
+
+1. **`qmodel` / `q37fmodel` / `gm51model` 确证下线**——四个账号的模型表里都没有。
+   按 P0-2 纪律**不删条目**，只把快照里的 `retiredCandidate` 连同真机依据一起落定
+   （第三方清单从「声称」升级为「已复核」）。显式调用仍然透传给上游裁决，
+   上游若恢复模型可直接复活。
+2. **快照原先漏登记 7 个上游真实存在的 key**：`ultimate` / `efficient` / `smodel` /
+   `cmodel`（仅 global）/ `gmodel_latest` / `jmodel` / `mmodel`。已补齐。
+   `mmodel`（MiniMax-M3.1-Flash，0.1 档）进了便宜档推荐。
+3. **`qwen-plus` 别名原指向 `qmodel`——已下线 key**，改指 `qmodel_38max`（0.2 档，
+   仍在表里）。这类「别名指到下线模型」不会报错，只会在调用时稳定失败，
+   单测 `qoder-model-catalog.test.js` 新增两条把这两个结论钉死。
+
+global 区另有两个高倍率模型：`smodel`（Sonus，8 档）、`cmodel`（Cantus，4 档）；
+`ultimate` 是 2 档。国内账号调不到这四个，`listModelEntries` 按 preferred 账号的
+region 出表，所以 /v1/models 的可见集合随主账号区域变化。
 
 **Qoder 的 usage 直接返回 credits 消耗**（三条直连通道里唯一如此）：
 `usage.credits = price_factor × tokens/1000`，比千问（读余额差）和 TRAE（读 usage_summary）都干净。
@@ -131,6 +150,27 @@ qoder2api-hub 记载的 71s 上限（hub 根本没有这一层判定：最短掐
   两个账号各挂一次就必然失败。
 
 两条底线没变：**下游拿 429**（客户端自动退避重试），**绝不把限流记成熔断**。
+
+**排队有两种形态，字段能分开（2026-11-28 真机实测）——分开判很重要，因为处置相反。**
+
+| | 真排队 | 伪装成排队的硬拒绝 |
+|---|---|---|
+| `queueType` | `p4` | `p1` |
+| `queueCount` | `≥1`（实测 1） | `0` |
+| `serviceAvailable` | `true` | `false` |
+| 含义 | 服务在，只是拥堵 | 身份被拒（`identity-guard.js` 记的那类） |
+| 处置 | 等着 / 走官方排队轮询，会放行 | **等永远不会放行**，必须中和 system 身份句 |
+
+两者都是 **HTTP 403 + `code 10605` + `subCode RESOURCE_LIMIT` + `isQueued:true`**，
+只看错误码分不开——必须解到最内层信封看这四个字段（信封通常嵌三层：
+`data:{headers,body}` → `{code,message}` → `{code,message}` → 最内层）。
+判别在 `model-locks.js` 的 `queueKindOf()`（返回 `real` / `hard` / `''` 不猜），
+锁池视图（`#/qoder-runtime`）据此打「真排队」/「硬拒绝」标签。
+
+这次实测还确认了一件反直觉的事：**四个账号（cn×2 + global×2）、跨 3 个模型同时都是
+`p4` 真排队，而额度全部健康**（1574 / 1697 / 299 / 0 credits）——所以 `p4` 不是
+额度耗尽导致的降级，是上游此刻的真实负载。判断「是不是额度问题」不该看排队，
+要看 `fetchQuota`（注意签名是 `fetchQuota(accessToken, region)`，传 account 对象会 401）。
 
 **限流是「稍后再来」，不是「服务坏了」——按 429 处置，绝不能进熔断（2026-10-27 修，可用性级）。**
 `upstream-errors.classify` 原来只认 HTTP 429 为 `soft`，而 Qoder 的限流是
@@ -887,3 +927,91 @@ svg 图标）；`script-src 'self'` 够用（Vite chunk 全是同源文件，无
 （「登录退避是防爆破的唯一防线」这类依赖是隐性的）。
 
 至此管理端公网化前置清单**全部就绪**：公网化只剩改监听地址一件事。
+
+## 凭证退场标记（2026-11-28，四通道统一口径）
+
+Qoder 的 `session.ensureAccount` 换票失败时原本只有「抛 401 + 换号」，没有
+「这份凭证已经废了」的记忆：同一个死号每次被池选中都白撞一次换票端点。
+
+现在与 TRAE / WorkBuddy / 千问共用一套口径（判据各有形状，纪律相同）：
+
+| 环节 | Qoder 的实现 |
+|---|---|
+| 判据 | `exchange()` 的 `expired: true`——比字符串可靠，上游明确判死才带 |
+| 写标记 | `session.ensureAccount` 失败分支写 `refreshRetiredAt` + `lastError='凭证失效（需重新登录）…'` |
+| 生效 | `auth.needsRefresh` 见标记返回 false，不再反复打换票端点 |
+| 判废 | **`channel-pool` 的 `credentialDead()`**（四通道共用）：标记 + access 已过期 → 不进候选 |
+| 清除 | 刷新成功分支 + `auth.upsert` 带新 refreshToken 时 |
+
+**判废为什么上移到池层**：四个通道的选号循环各异，而「标记 + access 已过期」
+是**与通道无关**的凭证事实。TRAE 与 WorkBuddy 曾各自实现过一次，Qoder/千问
+再抄就是第三、第四份——必然漂移。现在 `pickCandidate` 入口统一过滤。
+
+**语义边界（别改）**：`refreshRetiredAt` 只表示「换不了票」，**不是**「号不能
+用」——access 未过期时照样能跑（TRAE 实测 `expiresIn=0d` 仍成功出网一次），
+所以 `findUsable` 与 `pickCandidate` 都只在**双条件**下判废；没有 `expiresAt`
+的账号不敢判死（无法证明 access 已失效）。
+
+离线验证：`test/unit/credential-retired.test.js`（8 项：池层三条边界 + 四通道判据）。
+
+## 活动模型补充：HungerG（2026-11-29，issue #9；hub v1.10.1 同款设计）
+
+官方限时活动模型**不在动态模型清单里**（12 个数组都没有 `hunger` 字样——4 个
+账号 cn/global 原始响应逐字节搜过），只进官方应用/IDE 的选择器，但上游可直接按
+key 调用。hub 对 QoDuck 验证过同款链路（v1.9.2「discover QoDuck app-only
+model」，key `lmodel` 仅出现在 `app` 数组）。
+
+**key 是 `hmodel`，不是 "HungerG"**（这是本仓库比 hub 静态表更进一步的证据）：
+
+- 官方 0.5.21 应用（2026-11-27 构建，fast-update 包 360MB）内置文案表
+  `out/qoder-text/global-prod/bundle.json`：`modelPresentations.models.hmodel.label
+  = "HungerG"`（detail 就是五个 🔥）。
+- 同表 `lmodel = QoDuck`，与 hub 真机验证过的 API key 一致——**presentation 键
+  就是 API key**。hub 把显示名当 key（它自己的活动日志只见过 10605 排队，无成功
+  调用记录）；两个拼写都注册成别名，出站统一 `hmodel`，上游裁决。
+
+**免费窗口**：2026-11-23 24:00 ~ 11-30 24:00（UTC+8，官方活动页
+docs.qoder.com/zh/events/hungerg-free）。官方原口径「国际版个人账号（Free~Ultra）
+免费、不消耗 Credits（Max 思考档也按 0.0× 计费）；Team/Enterprise 不显示」；
+**2026-11-29 用户真机观察到国内版应用同样提供**（API 目录仍不列，双区都放行）。
+每账号有每日公平使用上限。四个思考档 low/medium/high/max；多模态；上下文 1M
+（默认档 200K）。
+
+**实现**（`catalog.js` 的「活动模型补充」节 + 三处接线）：
+
+| 环节 | 做法 |
+|---|---|
+| 条目来源 | `catalog.js` 的 `SUPPLEMENTS` 静态表（形状与 fetchModels 归一化行同形） |
+| /v1/models | `mergeSupplementEntries` 追加到三个出口（upstream / 兜底 / snapshot）——`qoder/HungerG`，`catalogSource: 'supplement'`；**动态表已列不覆盖**（官方哪天放进清单以官方为准），**过期自动隐藏** |
+| 管理端模型页 / chatlab | `model-info.qoderRows` 追加补充行（**双区视图都追加**——2026-11-29 用户真机观察国内版应用同样提供；concat 防污染共享缓存；`catalogSource: 'supplement'`；note 标注「官方活动模型，免费至 2026-11-30 24:00 (UTC+8)」）。顺带效应：billing-check 默认探针模型（真 0 价优先）窗口内自动落到 HungerG，窗口结束自动还原 |
+| 别名 | `constants.MODEL_ALIASES`：`HungerG`/`hungerg`/`hungerg-free`/`hungerg_free` → `hmodel`（静态表先行，运行时别名不抢） |
+| runOnce meta | `modelMeta` 缺席时回落 `supplementMetaOf`——思考档位归一化与 1M 档位不丢失 |
+| 区域提示 | `send()`：按 `supplementRegionOf` 提示区选号。**现值双区（''，无提示）**——官方活动页原口径仅国际版个人账户，2026-11-29 用户真机观察到国内版应用同样提供（两个国内账号的 API 目录仍不列它，app-only 模型不进目录，QoDuck/lmodel 当年同款），强推 intl 会饿死国内账号，选号交池的常规策略。哪天上游单区开关活动，改 `catalog.js` 的 `region` 字段即生效；**key 显式绑定的区域始终优先** |
+| 过期语义 | `HUNGERG_FREE_UNTIL_MS = 1796054400000`（2026-11-30 24:00 UTC+8，hub 同值）；过期只是**不自动列出**，显式调用照常透传 |
+
+**倍率纪律**：活动期 `rate: 0`（官方口径）；窗口结束后的倍率官方未公布——
+`rateOriginal: null` 不编。快照（`qoder-catalog.snapshot.json`）**不收** hmodel：
+快照是「第三方清单疑似下线」的领地，活动模型走补充表，两套语义不混。
+
+**验证状态（如实）**：2026-11-29 真机探测时四个账号**全部模型**（含 0.1 档
+qfmodel 与乱写的 no-such-model-xyz）统一回 p4 排队（queueCount=1 / retryAfter 60s /
+serviceAvailable=true，账号级 RESOURCE_LIMIT）——免费窗口高峰的账号级排队，
+**在模型校验之前**，所以 p4 信封不能证明也不能证伪 `hmodel` 的有效性；对照实验
+（hub 文档）表明无效 key 在放行后会得到明确的 `Cannot find model`。**600s 长预算
+探针（两个国际账号轮转）同样全程未放行**（2026-11-29 午后）——端到端验证待队列
+缓解（错峰时段 22:00-08:00 是自然的重试窗口；免费窗口内探测 0 成本）：
+
+```bash
+DUMATE_QODER_QUEUE_POLL_BUDGET_MS=600000 node -e "
+const qoder = require('./src/qoder');
+qoder.send({ model: 'qoder/HungerG',
+  messages: [{ role: 'user', content: 'reply with exactly: pong' }], max_tokens: 64 },
+  null, { reqId: 'hunger_e2e', probe: true }).then(
+  (o) => console.log('OK', JSON.stringify(o).slice(0, 400)),
+  (e) => console.log('ERR', e.message));"
+```
+
+离线验证：`node --test test/unit/qoder-hungerg.test.js`（8 项：key 收敛 / 行形状 /
+思考档位 / 过期纪律 / 动态表优先 / 区域提示 / 接线自证）；
+`qoder-model-catalog` 与 `qoder-model-metadata` 的名单断言已改为
+supplement-aware（锁「启用者在、禁用者不在」，不再锁字面名单——窗口结束后照样成立）。

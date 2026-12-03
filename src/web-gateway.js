@@ -16,19 +16,9 @@ const reqlog = require('./reqlog');
 const pointsCursor = require('./points-cursor');
 const modelmap = require('./modelmap');
 const { anthropicToOpenAI, openAIToAnthropic, mapFinishReason } = require('./anthropic');
-const { resolveMaxTokens } = require('./budget');
-
-// 输出预算字段归一化（对齐 server.js）：ZCode 3.19.1 会同时发 max_tokens 与
-// max_completion_tokens，上游只认 max_tokens，两个并存 400。收敛后删多余字段。
-function normalizeTokenParams(body) {
-  if (!body || typeof body !== 'object') return body;
-  if (Object.prototype.hasOwnProperty.call(body, 'max_completion_tokens')) {
-    const v = body.max_completion_tokens;
-    if (body.max_tokens == null && v != null) body.max_tokens = v;
-    delete body.max_completion_tokens;
-  }
-  return body;
-}
+const { resolveMaxTokens, normalizeTokenFields } = require('./budget');
+// 入站 JSON 统一解析（P1-2）：与 9080 同一份实现（src/inbound-json.js）。
+const { parseJsonBody, invalidJsonMessage } = require('./inbound-json');
 
 const PORT = parseInt(process.env.DUMATE_WEB_GATEWAY_PORT || '9084', 10);
 const HOST = process.env.DUMATE_WEB_GATEWAY_HOST || '127.0.0.1';
@@ -149,12 +139,12 @@ async function handleOpenAIChat(req, res) {
   const bodyStr = await readBody(req);
   if (bodyStr == null) return sendBodyTooLarge(res);
   let reqBody;
-  try {
-    reqBody = JSON.parse(bodyStr);
-  } catch (e) {
-    return sendJSON(res, 400, { error: { message: 'Invalid JSON body', type: 'invalid_request_error' } });
+  const pj = parseJsonBody(bodyStr);
+  if (pj.err) {
+    return sendJSON(res, 400, { error: { message: invalidJsonMessage(pj), type: 'invalid_request_error' } });
   }
-  normalizeTokenParams(reqBody);
+  reqBody = pj.value;
+  normalizeTokenFields(reqBody);
 
   const info = reqlog.describeRequest(reqBody);
   req._logPath = '/v1/chat/completions';
@@ -230,12 +220,12 @@ async function handleAnthropicMessages(req, res) {
   const bodyStr = await readBody(req);
   if (bodyStr == null) return sendBodyTooLarge(res);
   let anthropicReq;
-  try {
-    anthropicReq = JSON.parse(bodyStr);
-  } catch (e) {
-    return sendJSON(res, 400, { type: 'error', error: { type: 'invalid_request_error', message: 'Invalid JSON body' } });
+  const pan = parseJsonBody(bodyStr);
+  if (pan.err) {
+    return sendJSON(res, 400, { type: 'error', error: { type: 'invalid_request_error', message: invalidJsonMessage(pan) } });
   }
-  normalizeTokenParams(anthropicReq);
+  anthropicReq = pan.value;
+  normalizeTokenFields(anthropicReq);
 
   const info = reqlog.describeRequest(anthropicReq);
   req._logPath = '/v1/messages';
@@ -414,12 +404,12 @@ async function handleGoogleGenerate(req, res, pathModel, isStream) {
   const bodyStr = await readBody(req);
   if (bodyStr == null) return sendBodyTooLarge(res);
   let googleReq;
-  try {
-    googleReq = JSON.parse(bodyStr);
-  } catch (e) {
-    return sendJSON(res, 400, { error: { code: 400, message: 'Invalid JSON body', status: 'INVALID_ARGUMENT' } });
+  const pgg = parseJsonBody(bodyStr);
+  if (pgg.err) {
+    return sendJSON(res, 400, { error: { code: 400, message: invalidJsonMessage(pgg), status: 'INVALID_ARGUMENT' } });
   }
-  normalizeTokenParams(googleReq);
+  googleReq = pgg.value;
+  normalizeTokenFields(googleReq);
   googleReq.model = pathModel;
 
   const info = reqlog.describeRequest(googleReq, pathModel);

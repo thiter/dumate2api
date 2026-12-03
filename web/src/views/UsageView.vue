@@ -9,13 +9,33 @@
         <!-- 通道跟随顶栏的全局切换，不在这里另设选择器——两处各有一个
              开关必然出现互相矛盾的状态。这里只显示当前在看哪条通道 -->
         <a-tag :color="isQw ? 'cyan' : 'blue'" class="mr-1">{{ chLabel }}</a-tag>
-        <a-select v-model:value="days" size="small" style="width: 110px" :options="dayOptions" />
+        <LabSelect label="统计窗口" v-model:value="days" size="small" style="width: 110px" :options="dayOptions" />
         <!-- 月度账单 CSV（P2-18）：按当前页面选的月份导出，BOM + 公式注入防护在服务端 -->
-        <a-select v-model:value="billMonth" size="small" style="width: 130px" :options="billMonthOptions" />
+        <LabSelect label="账单月份" v-model:value="billMonth" size="small" style="width: 130px" :options="billMonthOptions" />
         <a-button size="small" class="ghost-btn" :loading="exporting" @click="exportMonthly">导出账单</a-button>
-        <a-button size="small" class="ghost-btn" :loading="loading" @click="load">刷新</a-button>
+        <!-- 用量聚合表 CSV（批次二十）：客户端生成（BOM + 公式注入防护与月度账单同款） -->
+        <a-dropdown>
+          <a-button size="small" class="ghost-btn">导出 CSV</a-button>
+          <template #overlay>
+            <a-menu @click="exportCsvMenu">
+              <a-menu-item key="daily">按天聚合</a-menu-item>
+              <a-menu-item key="model">按模型</a-menu-item>
+              <a-menu-item key="key">按密钥</a-menu-item>
+            </a-menu>
+          </template>
+        </a-dropdown>
+        <a-button size="small" class="ghost-btn" :loading="loading" @click="refresh">刷新</a-button>
       </template>
     </PageHeader>
+
+    <!-- 读取失败横幅：失败后页面保留旧数据（或显示 —），没有它会读成「窗口内没有请求」 -->
+    <a-alert
+      v-if="loadErr"
+      type="error"
+      show-icon
+      :message="loadErr"
+      description="统计数据来自网关埋点；可点右上角「刷新」重试。"
+    />
 
     <!-- 顶部卡片 -->
     <a-row :gutter="[16, 16]">
@@ -59,7 +79,13 @@
                   : isWb
                     ? (wbTotals.remain ?? '—')
                     : (data?.cards.today.consumed_points ?? '—')"
-              :precision="isQw || isTw || isWb || data?.cards.today.consumed_points == null ? undefined : 2"
+              :precision="isTw
+                ? smartPrecision(twTotals.remain)
+                : isQw
+                  ? undefined
+                  : isWb
+                    ? smartPrecision(wbTotals.remain)
+                    : smartPrecision(data?.cards.today.consumed_points)"
               :value-style="isQw || isTw || isWb ? 'color:var(--lab-primary)' : undefined"
             />
             <div class="text-xs text-slate-500 mt-2">
@@ -73,7 +99,7 @@
                 </template>
                 <template v-else-if="twTotals.remain != null">
                   按账号独立计算<template v-if="twTotals.limit">
-                    · 上限合计 <span class="num">{{ twTotals.limit.toLocaleString('zh-CN') }}</span>
+                    · 上限合计 <span class="num">{{ fmtInt(twTotals.limit) }}</span>
                   </template>
                 </template>
                 <span v-else>取不到 TRAE 额度</span>
@@ -127,13 +153,23 @@
            - TTFB 的分母只数**报了首字的请求**（老日志没这个字段），无样本显示「—」
            - 命中率的分母剔掉**缓存写入**（写入这轮没被读过，算进分母等于把预热轮
              当成没命中）；分母为 0 时显示「—」而不是 0% -->
-    <a-card title="首字延迟与缓存命中" :bordered="false" class="mt-4">
+    <a-card title="首字延迟与缓存命中" :bordered="false">
       <template #extra>
         <span class="text-xs text-slate-400">分桶账本 · 含已折叠的历史</span>
       </template>
       <a-spin v-if="loading && !agg" size="small" />
       <template v-else-if="agg?.totals">
-        <div class="grid grid-cols-2 md:grid-cols-4 gap-3">
+        <!-- 全部样本挤在同一桶时（低流量窗口常态），p50/p90/p95 三个 tile
+             全等（≈250ms ×3），读起来像显示坏了。收成一行说明——数据信息
+             一点不少（桶区间 + 样本数），只是不再重复三遍 -->
+        <template v-if="ttfbSameBucket">
+          <div class="text-sm mb-1">
+            首字 p50 / p90 / p95 全部落在
+            <b class="num">{{ ttfbRange(agg.totals.ttfb_p50) }}</b>
+            桶（样本 <span class="num">{{ fmt(agg.totals.ttfb_samples || 0) }}</span>）
+          </div>
+        </template>
+        <div v-else class="grid grid-cols-2 md:grid-cols-4 gap-3">
           <div>
             <div class="block-label">首字 p50</div>
             <div class="num text-lg">{{ ttfbText(agg.totals.ttfb_p50) }}</div>
@@ -144,6 +180,13 @@
             <div class="num text-lg">{{ ttfbText(agg.totals.ttfb_p90) }}</div>
             <div class="text-xs text-slate-400">{{ ttfbRange(agg.totals.ttfb_p90) }}</div>
           </div>
+          <div>
+            <div class="block-label">首字 p95</div>
+            <div class="num text-lg">{{ ttfbText(agg.totals.ttfb_p95) }}</div>
+            <div class="text-xs text-slate-400">{{ ttfbRange(agg.totals.ttfb_p95) }}</div>
+          </div>
+        </div>
+        <div class="grid grid-cols-2 md:grid-cols-4 gap-3 mt-3">
           <div>
             <div class="block-label">首字均值 / 最慢</div>
             <div class="num text-lg">{{ ttfbText(agg.totals.ttfb_avg_ms) }}</div>
@@ -185,18 +228,18 @@
           </div>
         </div>
         <div class="text-xs text-slate-400 mt-2">
-          首字延迟用 8 段直方图（250/500/1s/2s/5s/10s/30s），p50/p90 是**段上界的近似值**，
+          首字延迟用 8 段直方图（250/500/1s/2s/5s/10s/30s），p50/p90/p95 是**段上界的近似值**，
           括号里给出真实区间；无样本时显示「—」，不按 0ms 报。
         </div>
       </template>
-      <a-empty v-else description="窗口内还没有分桶数据" />
+      <a-empty v-else :description="aggErr || '窗口内还没有分桶数据'" />
     </a-card>
 
     <!-- 今日概览：只有请求数与 token 说不清「今天跑得怎么样」，
          补上成功率、快慢与今日在用的模型 -->
-    <a-card title="今日概览" :bordered="false" class="mt-4">
+    <a-card title="今日概览" :bordered="false">
       <a-spin v-if="loading && !data" size="small" />
-      <a-empty v-else-if="!data || !data.cards.today.requests" description="今天还没有请求" />
+      <a-empty v-else-if="!data || !data.cards.today.requests" :description="loadErr || '今天还没有请求'" />
       <template v-else>
         <a-descriptions :column="{ xs: 1, sm: 2, xl: 4 }" size="small" bordered>
           <a-descriptions-item label="请求数">
@@ -284,7 +327,7 @@
 
     <!-- 全价请求洞察（hub v1.7.21 融合）：prompt ≥ 阈值且确认零缓存的请求——
          换前缀 / 新开会话 / 压缩后首轮的高成本形态，单行日志看不出来。 -->
-    <a-card title="全价请求洞察" :bordered="false" class="mt-4">
+    <a-card title="全价请求洞察" :bordered="false">
       <template #extra>
         <span class="text-xs text-slate-400">阈值 ≥ {{ compact(agg?.full_price?.threshold ?? 100000) }} prompt token 且确认零缓存</span>
       </template>
@@ -317,7 +360,7 @@
           积分占比不做：各通道积分口径不同且埋点无统一 credits 字段，不编数。
         </div>
       </template>
-      <a-empty v-else description="窗口内没有全价请求——前缀复用良好" />
+      <a-empty v-else :description="aggErr || '窗口内没有全价请求——前缀复用良好'" />
     </a-card>
 
     <a-alert
@@ -329,19 +372,28 @@
     />
 
     <!-- Token 消耗趋势 -->
-    <a-card title="Token 消耗趋势" :bordered="false" class="mt-4">
+    <a-card title="Token 消耗趋势" :bordered="false">
       <template #extra><span class="text-xs text-slate-400">按天聚合</span></template>
       <a-spin v-if="loading && !data" size="small" />
-      <a-empty v-else-if="!data || !data.daily.length" description="还没有请求记录" />
+      <a-empty v-else-if="!data || !data.daily.length" :description="loadErr || '还没有请求记录'" />
       <div v-else ref="chartEl" style="height: 280px"></div>
     </a-card>
 
+    <!-- 模型 Top 10（批次二十）：窗口内 Token 消耗前十，横向条形——
+         按模型表是全量明细，这张图回答「大头在哪」 -->
+    <a-card title="模型 Top 10" :bordered="false">
+      <template #extra><span class="text-xs text-slate-400">窗口内 Token 消耗</span></template>
+      <a-spin v-if="loading && !data" size="small" />
+      <a-empty v-else-if="!data || !data.by_model.length" :description="loadErr || '窗口内没有请求'" />
+      <div v-else ref="topChartEl" style="height: 300px"></div>
+    </a-card>
+
     <!-- 按模型 / 按密钥 -->
-    <a-row :gutter="[16, 16]" class="mt-4">
+    <a-row :gutter="[16, 16]">
       <a-col :xs="24" :md="12">
         <a-card title="按模型" :bordered="false">
           <a-spin v-if="loading && !data" size="small" />
-          <a-empty v-else-if="!data || !data.by_model.length" description="暂无数据" />
+          <a-empty v-else-if="!data || !data.by_model.length" :description="loadErr || '窗口内没有请求'" />
           <a-table
             v-else
             size="small"
@@ -369,7 +421,7 @@
       <a-col :xs="24" :md="12">
         <a-card title="按密钥" :bordered="false">
           <a-spin v-if="loading && !data" size="small" />
-          <a-empty v-else-if="!data || !data.by_key.length" description="暂无数据" />
+          <a-empty v-else-if="!data || !data.by_key.length" :description="loadErr || '窗口内没有请求'" />
           <a-table
             v-else
             size="small"
@@ -377,6 +429,7 @@
             :data-source="data.by_key"
             :columns="keyColumns"
             row-key="name"
+            :sticky="{ offsetHeader: 58 }"
           >
             <template #bodyCell="{ column, record }">
               <template v-if="column.key === 'name'">
@@ -400,7 +453,7 @@
 
     <!-- 千问办公的积分池。与搭子的「按账号积分消耗」是两套账：
          千问的积分在 qwenwork.cn 的付费池里（每日免费额度上游已停发） -->
-    <a-card v-if="isQw" title="千问办公积分" :bordered="false" class="mt-4">
+    <a-card v-if="isQw" title="千问办公积分" :bordered="false">
       <a-spin v-if="loading && !qw" size="small" />
       <a-empty v-else-if="!qw || !qw.ok" :description="qw?.error || '取不到千问积分'" />
       <template v-else>
@@ -455,9 +508,11 @@
 
     <!-- TRAE Work 的额度。与千问的三个池子、搭子的上游账单是三套账，
          不合并成一个「积分」区块——合并出来的数字没有任何一处对得上 -->
-    <a-card v-if="isTw" title="TRAE Work 额度" :bordered="false" class="mt-4">
+    <a-card v-if="isTw" title="TRAE Work 额度" :bordered="false">
       <a-spin v-if="loading && !twLoaded" size="small" />
-      <a-empty v-else-if="!twRows.length" description="还没有 TRAE Work 账号" />
+      <!-- 三态：读取中 / 读取失败（twLoaded 还是 false） / 真没账号——
+           网络故障被读成「没有账号」正是 TRAE 段踩过的坑 -->
+      <a-empty v-else-if="!twRows.length" :description="twLoaded ? '还没有 TRAE Work 账号' : '读取 TRAE 额度失败，可点右上角「刷新」重试'" />
       <template v-else>
         <a-table
           size="small"
@@ -478,12 +533,12 @@
                 <span class="text-xs text-slate-400">按请求数计</span>
               </span>
               <span v-else-if="record.remain != null" class="font-medium num">
-                {{ record.remain.toLocaleString('zh-CN') }}
+                {{ fmtInt(record.remain) }}
               </span>
               <span v-else class="text-slate-400">—</span>
             </template>
             <template v-else-if="column.key === 'limit'">
-              <span v-if="record.limit" class="num">{{ record.limit.toLocaleString('zh-CN') }}</span>
+              <span v-if="record.limit" class="num">{{ fmtInt(record.limit) }}</span>
               <span v-else class="text-slate-400">—</span>
             </template>
             <template v-else-if="column.key === 'checkin'">
@@ -503,11 +558,11 @@
 
     <!-- WorkBuddy 的额度。与千问的三个池子、TRAE 的单一 credits 都是不同的账：
          国内是套餐包（各包独立到期），国际是订阅制（无积分口径） -->
-    <a-card v-if="isWb" title="WorkBuddy 额度" :bordered="false" class="mt-4">
+    <a-card v-if="isWb" title="WorkBuddy 额度" :bordered="false">
       <a-spin v-if="loading && !wbLoaded" size="small" />
       <a-empty
         v-else-if="!wbRows.length"
-        :description="`还没有${isIntlRegion() ? '国际' : '国内'}版账号`"
+        :description="wbLoaded ? `还没有${isIntlRegion() ? '国际' : '国内'}版账号` : '读取 WorkBuddy 额度失败，可点右上角「刷新」重试'"
       />
       <template v-else>
         <a-table
@@ -558,9 +613,14 @@
 
     <!-- 按账号积分消耗：只有搭子有上游计费账单。直连通道的账在各自的
          池子里，挂一张空表出来只会让人以为「这条通道没消耗」 -->
-    <a-card v-if="!isQw && !isTw && !isWb" title="按账号积分消耗" :bordered="false" class="mt-4">
+    <a-card v-if="!isQw && !isTw && !isWb" title="按账号积分消耗" :bordered="false">
       <div class="text-xs text-slate-500 mb-2">
-        来自上游计费记录（近 {{ data?.days ?? days }} 天）——本地日志算不出扣费，单价在上游。
+        来自上游计费记录（{{ (data?.days ?? days) === 1 ? '今天' : `近 ${data?.days ?? days} 天` }}）——本地日志算不出扣费，单价在上游。
+        <!-- 批次二十：命中预热缓存时必须标时间——缓存与实时混着看却不标，
+             读的人无从判断数字新旧（keepalive 空闲时段与页面加载后台预热） -->
+        <template v-if="data?.points_cache?.cached">
+          · 数字缓存于 <span class="num">{{ fmtTime(data.points_cache.cached_at ?? 0) }}</span>（后台自动预热）
+        </template>
       </div>
       <a-spin v-if="loading && !data" size="small" />
       <a-table
@@ -594,8 +654,9 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import PageHeader from '@/components/PageHeader.vue'
 import client from '@/api/client'
+import { smartPrecision } from '@/utils/statPrecision'
 import { channelStore, CHANNELS, isTraework, isQwenwork, isWorkBuddy, channelParam } from '@/stores/channel'
-import { regionParam, isIntlRegion } from '@/stores/region'
+import { regionParam, regionStore, isIntlRegion } from '@/stores/region'
 import { qwenworkApi } from '@/api/qwenwork'
 import { traeworkApi } from '@/api/traework'
 import { workbuddyApi } from '@/api/workbuddy'
@@ -613,13 +674,18 @@ import * as echarts from 'echarts/core'
 import { BarChart } from 'echarts/charts'
 import { GridComponent, TooltipComponent } from 'echarts/components'
 import { CanvasRenderer } from 'echarts/renderers'
-import { SERIES, INK, TOOLTIP_BASE, axisStyle, compactNum, exactNum, barSeries } from '@/utils/chartTheme'
+import { SERIES, INK, TOOLTIP_BASE, axisStyle, countAxis, ensureChart, exactNum, barSeries } from '@/utils/chartTheme'
+import { quietError, clearQuietError } from '@/utils/quietToast'
 import { useAutoRefresh } from '@/stores/ui'
+import { fmtMs, compact, fmtQw, fmtInt, fmtTime, fmtTimeShort, fmtClock } from '@/utils/format'
 
 echarts.use([BarChart, GridComponent, TooltipComponent, CanvasRenderer])
 
 const data = ref<UsageOverview | null>(null)
 const loading = ref(false)
+// 读取失败横幅：失败后页面保留旧数据（或显示 —），没有横幅会把「读取失败」
+// 读成「窗口内没有请求」。auto-refresh 挂着 load()，报错走 quietError 去重
+const loadErr = ref('')
 const lastRefresh = ref('')
 const days = ref(30)
 // 月度账单：月份列表来自服务端账本（只列真有数据的月份），空 = 全量
@@ -657,6 +723,40 @@ async function exportMonthly() {
   }
 }
 
+// ---- 用量聚合表 CSV（批次二十，客户端生成）----
+// 公式注入防护与月度账单（monthly-billing.js csvCell）同款：前导单引号把
+// 公式变文本；含逗号/引号/换行的单元格加引号转义
+function csvCellOf(v: unknown): string {
+  let s = String(v == null ? '' : v)
+  if (/^\s*[=+\-@]/.test(s)) s = `'${s}`
+  return /[",\r\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s
+}
+
+function exportCsvMenu({ key }: { key: string | number }) {
+  const d = data.value as any
+  if (!d) { message.warning('还没有数据，先刷新一次'); return }
+  let head: string[]
+  let rows: (string | number)[][]
+  if (key === 'daily') {
+    head = ['日期', '请求数', 'Token', '失败数']
+    rows = (d.daily || []).map((r: any) => [r.day, r.requests, r.total_tokens, r.failed])
+  } else if (key === 'model') {
+    head = ['模型', '请求数', '输入 Token', '输出 Token', '总 Token', '失败数', '平均耗时ms']
+    rows = (d.by_model || []).map((r: any) => [r.model, r.requests, r.input_tokens, r.output_tokens, r.total_tokens, r.failed, r.avg_ms])
+  } else {
+    head = ['密钥', '请求数', '输入 Token', '输出 Token', '总 Token', '失败数', '平均耗时ms']
+    rows = (d.by_key || []).map((r: any) => [r.name, r.requests, r.input_tokens, r.output_tokens, r.total_tokens, r.failed, r.avg_ms])
+  }
+  const csv = '\uFEFF' + [head.join(','), ...rows.map((r) => r.map(csvCellOf).join(','))].join('\r\n')
+  const blob = new Blob([csv], { type: 'text/csv;charset=utf-8' })
+  const url = URL.createObjectURL(blob)
+  const a = document.createElement('a')
+  a.href = url
+  a.download = `dumate2api-usage-${key}-${d.days ?? days.value}d.csv`
+  a.click()
+  URL.revokeObjectURL(url)
+}
+
 // 全价请求洞察（/usage/agg 的 full_price 段）：与 overview 同窗口（days 天）。
 // 聚合失败不挡用量主视图——静默给空，卡片回落到「没有全价请求」的空态。
 interface FullPrice {
@@ -682,6 +782,7 @@ interface AggTotals {
   ttfb_slow?: number
   ttfb_p50?: TtfbPoint | null
   ttfb_p90?: TtfbPoint | null
+  ttfb_p95?: TtfbPoint | null
   /** 命中率：分子分母都摊出来，页面直显、复核也直显 */
   cache_hit?: {
     numerator: number
@@ -698,6 +799,9 @@ interface AggSnapshot {
   totals?: AggTotals
 }
 const agg = ref<AggSnapshot | null>(null)
+// /usage/agg 失败时 agg 为 null，与「窗口内真的没有数据」同形——分开记账，
+// 空态文案不能把一次读取失败断言成「前缀复用良好」这种正面结论。
+const aggErr = ref('')
 
 /** 首字分位数的显示：无样本是「—」（不是 0ms） */
 function ttfbText(p?: TtfbPoint | number | null) {
@@ -710,6 +814,13 @@ function ttfbRange(p?: TtfbPoint | null) {
   if (!p) return ''
   return p.hi == null ? `${fmtMs(p.lo)} 以上` : `${fmtMs(p.lo)}–${fmtMs(p.hi)}`
 }
+/** 三个分位数是否落在同一桶（低流量窗口常态，三 tile 全等无信息量） */
+const ttfbSameBucket = computed(() => {
+  const t = agg.value?.totals
+  if (!t?.ttfb_p50 || !t?.ttfb_p90 || !t?.ttfb_p95) return false
+  const same = (a: TtfbPoint, b: TtfbPoint) => a.lo === b.lo && a.hi === b.hi
+  return same(t.ttfb_p50, t.ttfb_p90) && same(t.ttfb_p90, t.ttfb_p95)
+})
 /** 首字 > 3s 的占比：分母是**有首字样本**的请求，不是全部请求 */
 function slowShare(t?: AggTotals | null) {
   const n = Number(t?.ttfb_samples || 0)
@@ -804,45 +915,42 @@ const wbColumns = [
   { title: '今日签到', key: 'checkin' },
 ]
 
-// 积分保留 2~4 位：实测单次消耗 0.0025，按 2 位显示会变成 0
-const fmtQw = (n: number | null | undefined) =>
-  n == null ? '—' : Number(n).toLocaleString('zh-CN', { maximumFractionDigits: 4 })
 
 // 额度刷新时刻（上游 active_wallet 的 valid_to = 月度额度刷新点）
 const fmtReset = (s: string) => {
   const d = new Date(s)
-  return Number.isFinite(d.getTime())
-    ? d.toLocaleString('zh-CN', { hour12: false, month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' })
-    : s
+  return Number.isFinite(d.getTime()) ? fmtTimeShort(d.getTime()) : s
 }
 
 // 「未标注」= channel 字段上线前的历史记录。不并入任一通道——那会让
 // 搭子的历史数字凭空变大，而用户无从察觉。
-// 首字延迟的展示格式：与请求日志页保持一致（秒/毫秒自动切换）
-function fmtMs(ms?: number | null) {
-  if (ms == null) return '—'
-  return ms >= 1000 ? `${(ms / 1000).toFixed(2)}s` : `${ms}ms`
-}
 
 // 已按单通道过滤时服务端不返回 by_channel（只会得到一行自己的数据），
 // 此时不再显示「按通道」区块
 const hasUntagged = computed(() => (data.value?.by_channel || []).some((c) => c.id === 'untagged'))
 
 const dayOptions = [
+  // 今天 = days=1（最近 24 小时滚动窗口，与请求日志页「近 24 小时」同口径；
+  // 后端 clampInt 下限本来就是 1，无需后端改动）
+  { label: '今天', value: 1 },
+  { label: '近 3 天', value: 3 },
   { label: '近 7 天', value: 7 },
   { label: '近 30 天', value: 30 },
   { label: '近 90 天', value: 90 },
 ]
 
+// 数值列可排序：窗口内模型/密钥按请求数或 Token 倒序看「大头在哪」，
+// 不必在几十行里肉眼找最大值
+const numSorter = (key: string) => (a: any, b: any) => (a[key] || 0) - (b[key] || 0)
 const modelColumns = [
   { title: '模型', key: 'name' },
-  { title: '请求', key: 'requests', width: '26%' },
-  { title: 'Token', key: 'tokens', width: '26%' },
+  { title: '请求', key: 'requests', width: '26%', sorter: numSorter('requests') },
+  { title: 'Token', key: 'tokens', width: '26%', sorter: numSorter('tokens') },
 ]
 const keyColumns = [
   { title: '密钥', key: 'name' },
-  { title: '请求', key: 'requests', width: '26%' },
-  { title: 'Token', key: 'tokens', width: '26%' },
+  { title: '请求', key: 'requests', width: '26%', sorter: numSorter('requests') },
+  { title: 'Token', key: 'tokens', width: '26%', sorter: numSorter('tokens') },
 ]
 const accountColumns = [
   { title: '账号', key: 'name' },
@@ -858,11 +966,7 @@ const twColumns = [
   { title: '今日签到', key: 'checkin', width: '20%' },
 ]
 
-const fmt = (n: number) => n.toLocaleString('zh-CN', { maximumFractionDigits: 2 })
-const compact = (n: number) =>
-  n >= 1e9 ? (n / 1e9).toFixed(1) + 'B'
-    : n >= 1e6 ? (n / 1e6).toFixed(1) + 'M'
-    : n >= 1e3 ? (n / 1e3).toFixed(1) + 'K' : String(n)
+const fmt = (n: number) => fmtInt(n)
 
 const successRateText = computed(() => {
   const r = data.value?.cards.today.success_rate
@@ -875,10 +979,45 @@ const successRateColor = computed(() => {
 
 const chartEl = ref<HTMLElement | null>(null)
 let chartInst: echarts.ECharts | null = null
+const topChartEl = ref<HTMLElement | null>(null)
+let topChartInst: echarts.ECharts | null = null
+
+// 模型 Top 10（批次二十）：横向条形，窗口内 Token 消耗前十——
+// 按模型表是全量明细，这张图回答「大头在哪」。y 类目轴反转传值使
+// 消耗最大的停在顶部（类目轴自下而上排）。
+function renderTopChart() {
+  if (!topChartEl.value || !data.value) return
+  topChartInst = ensureChart(topChartInst, topChartEl.value!)
+  const rows = (data.value.by_model || []).slice(0, 10).slice().reverse()
+  topChartInst.setOption({
+    grid: { left: 8, right: 48, top: 8, bottom: 8, containLabel: true },
+    tooltip: {
+      ...TOOLTIP_BASE,
+      trigger: 'axis',
+      axisPointer: { type: 'shadow' },
+      formatter: (params: any[]) => {
+        const p = params[0]
+        const row = rows[p.dataIndex]
+        if (!row) return ''
+        return `<div style="color:${INK.muted};font-size:11px">${row.model}</div>`
+          + `<div style="margin-top:2px">Token <b>${exactNum(row.total_tokens)}</b></div>`
+          + `<div>请求 <b>${exactNum(row.requests)}</b>${row.failed ? ` · <span style="color:var(--lab-danger)">失败 ${exactNum(row.failed)}</span>` : ''}</div>`
+      },
+    },
+    xAxis: countAxis(),
+    yAxis: {
+      type: 'category',
+      data: rows.map((r) => r.model),
+      ...axisStyle({ showGrid: false }),
+      axisLabel: { width: 150, overflow: 'truncate' },
+    },
+    series: [barSeries({ data: rows.map((r) => r.total_tokens), color: SERIES[1] })],
+  }, { notMerge: true })
+}
 
 function renderChart() {
   if (!chartEl.value || !data.value) return
-  if (!chartInst) chartInst = echarts.init(chartEl.value)
+  chartInst = ensureChart(chartInst, chartEl.value!)
 
   const rows = data.value.daily
   chartInst.setOption({
@@ -901,17 +1040,25 @@ function renderChart() {
       data: rows.map((r) => r.day.slice(5)),
       ...axisStyle({ showGrid: false }),
     },
-    yAxis: {
-      type: 'value',
-      ...axisStyle({ formatter: (v: number) => compactNum(v) }),
-    },
+    yAxis: countAxis(),
     // 单序列用槽位 1 一种颜色即可，不做「越大越深」的值映射——
     // 那会把长度已经表达过的信息再用色相编码一遍，白白占掉唯一的颜色通道
     series: [barSeries({ data: rows.map((r) => r.total_tokens), color: SERIES[0] })],
   })
 }
 
+// 手动刷新走 loud 路径：quietError 会把连续失败去重吞掉，手动动作每次都要有反馈
+function refresh() {
+  clearQuietError('usage-overview')
+  load()
+}
+
+// 竞态守卫：days/通道/区域/自动刷新四处都能并发触发，慢的旧响应晚到
+// 会把 data/credits 覆盖成旧筛选条件的结果
+let usageSeq = 0
+
 async function load() {
+  const seq = ++usageSeq
   loading.value = true
   // 每次加载都重置 TRAE 的「已取到」标志：切通道时旧值 true 会先闪一次空态
   twLoaded.value = false
@@ -931,7 +1078,9 @@ async function load() {
       // 全价窗口与 overview 对齐（hours=days*24）；失败不影响主视图
       client.get(`/usage/agg?hours=${days.value * 24}${ch ? `&channel=${ch}` : ''}`).catch(() => null),
     ])
+    if (seq !== usageSeq) return // 旧条件的慢响应，作废
     data.value = usage.data
+    aggErr.value = aggRes ? '' : '聚合统计读取失败'
     agg.value = (aggRes as any)?.data || null
     if (isTw.value) {
       twRows.value = (credits as any)?.data?.rows || []
@@ -941,25 +1090,41 @@ async function load() {
       wbRows.value = (credits as any)?.data?.rows || []
       wbLoaded.value = true
     }
-    lastRefresh.value = new Date().toLocaleTimeString('zh-CN')
+    lastRefresh.value = fmtClock(Date.now())
+    loadErr.value = ''
+    clearQuietError('usage-overview')
     await nextTick()
     renderChart()
-  } catch {
+    renderTopChart()
+  } catch (e: any) {
     // 失败保留上一份数据（或显示 —），不把错误态伪装成加载态。
-    // 千问卡的错误说明由 qw.error 自带；这里静默即可。
+    // 横幅给一次性结论；toast 走 quietError 去重（auto-refresh 每 10s 重拉，
+    // 不去重 = 接口一坏每分钟弹 6 条同样的 toast）。
+    loadErr.value = e?.response?.data?.error || e?.message || '读取用量统计失败'
+    quietError(message.error, 'usage-overview', loadErr.value)
+    // 千问卡的错误说明由 qw.error 自带；这里不再重复弹。
   } finally {
     loading.value = false
   }
 }
 
-function onResize() { chartInst?.resize() }
+function onResize() {
+  chartInst?.resize()
+  topChartInst?.resize()
+}
 
 watch(days, load)
 // 切通道要重新拉数据（服务端过滤），不能只改前端显示
 watch(() => channelStore.current, load)
+// 切区域重拉（顶栏统一切换）：qoder/workbuddy/traework 的用量与额度按区域过滤；
+// 搭子/千问没有国际版（regionParam 为空），不用重拉
+watch(() => regionStore.current, () => { if (regionParam()) load() })
 
 // 主题切换（夜间模式）重绘：canvas 读不到 CSS 变量，按新主题常量重建 option
-function onThemePaint() { renderChart() }
+function onThemePaint() {
+  renderChart()
+  renderTopChart()
+}
 
 
 // 自动刷新（P2-12）：注册后由顶栏的间隔开关驱动，卸载时自动注销
@@ -976,6 +1141,8 @@ onBeforeUnmount(() => {
   window.removeEventListener('lab:theme', onThemePaint)
   chartInst?.dispose()
   chartInst = null
+  topChartInst?.dispose()
+  topChartInst = null
 })
 </script>
 

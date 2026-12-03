@@ -70,6 +70,11 @@ export interface WorkBuddyCreditRow {
     expireAt: number | null
     /** 精确剩余（缺失为 null——整数 remain 是 floor） */
     remainPrecise?: number | null
+    /**
+     * 月度刷新池（体验版等）：到期时间是刷新点不是作废点。
+     * 临期聚合/倒计时必须跳过——官方「平台奖励积分」列表也不列它。
+     */
+    renewable?: boolean
   }>
   lastCheckin: number | null
   error: string
@@ -99,6 +104,30 @@ export interface WorkBuddyDashAccount {
  *      繁忙模型」，那是撒谎——实际仍会打过去。
  *   3. `crowded` 只含 congested / unavailable 两档。`busy` 是偏忙，不是拥挤。
  */
+/** 6004 模型额度窗口（批次十 windowprobe）：登记在 model_cap 分支，探针到点钉窗口起点 */
+export interface WorkBuddyWindowsResp {
+  ok: boolean
+  /** 探针开关（DUMATE_WORKBUDDY_WINDOW_PROBE），关闭时窗口表只会缩小不会更新 */
+  enabled: boolean
+  next_due_in_ms: number | null
+  windows: WorkBuddyWindow[]
+  error?: string
+}
+
+export interface WorkBuddyWindow {
+  accountId: number
+  region: string
+  model: string
+  resetAt: number
+  attempts: number
+  detail: string
+  registeredAt: number
+  /** 路由层派生：resetAt <= now */
+  due: boolean
+  /** 距到点毫秒数（>=0） */
+  in_ms: number
+}
+
 export interface WorkBuddyBusy {
   ok: boolean
   region: 'cn' | 'global'
@@ -128,6 +157,43 @@ export interface WorkBuddyBusy {
  * 逐项记明。界面必须区分「查到了是 0」与「没查到（null）」——这是本项目
  * 反复强调的一条（null ≠ 0）。
  */
+/**
+ * 官方逐请求用量账本（`GET /workbuddy/usage-official`，P1-6）——**只读**。
+ *
+ * R2 两本账：这是**官方账本**（含官方客户端直连的消耗，网关 reqlog 看不到的
+ * 那一半）；与用量页的网关侧账本并列呈现，不是「一个总量的两部分」。
+ * credit 缺失/0 = 「这条记录没带」= 不知道，不是免费——creditsUnknown 如实单列。
+ */
+export interface WorkBuddyUsageOfficial {
+  ok: boolean
+  window_hours: number
+  start: string
+  end: string
+  totals: {
+    requests: number
+    credits: number
+    creditsUnknown: number
+    accounts: number
+    active: number
+    truncated: boolean
+  }
+  by_account: Array<{
+    id: number
+    name: string
+    region: string
+    requests: number
+    creditsKnown: number
+    creditsUnknown: number
+    truncated: boolean
+    error?: string
+  }>
+  by_model: Array<{ model: string; requests: number; credits: number; creditsUnknown: number }>
+  series: Array<{ day: string; requests: number; credits: number }>
+  errors: Array<{ id: number; name: string; error: string }>
+  skipped_enterprise?: number
+  note?: string
+}
+
 export interface WorkBuddyGrowth {
   ok: boolean
   region: 'cn' | 'global'
@@ -334,6 +400,34 @@ export interface WorkBuddyGuard {
   note?: string
 }
 
+/** 模型规则（批次十二/十三）。models 元素可带 cn:/global: 前缀，裸名两域命中 */
+export interface WorkBuddyModelRule {
+  id: string
+  name: string
+  mode: 'deny' | 'allow'
+  models: string[]
+  note?: string
+  updatedAt: string
+}
+
+/** GET /workbuddy/model-rules 的返回（?account_id=&model= 时附 account 诊断视图） */
+export interface WorkBuddyModelRulesView {
+  ok: boolean
+  rules: WorkBuddyModelRule[]
+  /** 规则 id → 挂载账号数 */
+  counts: Record<string, number>
+  /** 账号 id → 挂着的规则 id 全量映射 */
+  assignments: Record<string, string[]>
+  account?: {
+    id: number
+    nickname: string
+    region: 'cn' | 'global'
+    ruleIds: string[]
+    /** 指定 model 时的判定结果（排查用）；未指定 model 时无此字段 */
+    blocked?: boolean
+  } | null
+}
+
 export const workbuddyApi = {
   status: (region?: 'cn' | 'intl') =>
     client.get<WorkBuddyStatus>(`/workbuddy/status${region ? `?region=${region}` : ''}`),
@@ -435,6 +529,40 @@ export const workbuddyApi = {
     const qs = q.length ? '?' + q.join('&') : ''
     return client.get<WorkBuddyBusy>(`/workbuddy/busy${qs}`)
   },
+  /** 6004 模型额度窗口表（批次十）：登记侧在 model_cap 分支，探针到点钉窗口起点 */
+  windows: () =>
+    client.get<{
+      ok: boolean
+      enabled: boolean
+      next_due_in_ms: number | null
+      windows: WorkBuddyWindow[]
+      error?: string
+    }>('/workbuddy/windows'),
+  /**
+   * 立即探针：只探**已到点**的窗口（未到点提前探会把「还没重置」误记成一次
+   * 尝试，后端刻意拦掉）。探针是真实计费请求，按钮文案要传达这一点。
+   */
+  runWindowsProbe: () =>
+    client.post<{
+      ok: boolean
+      sent: number
+      not_due?: number
+      note?: string
+      results?: Array<{ accountId: number; model: string; opened: boolean; limited: boolean; resetAt: number | null; detail: string }>
+      error?: string
+    }>('/workbuddy/windows/run'),
+  /**
+   * 成长任务补领清扫（accept 幂等报名 + claim 完成未领 + 连登兑换）。
+   * 手动触发入口——自动化开关（DUMATE_WORKBUDDY_TASKS_SWEEP）默认关，
+   * 写操作独立开关纪律：手动按钮不受它管。
+   */
+  tasksSweep: (opts: { id?: number; group?: string } = {}) =>
+    client.post<{
+      ok: boolean
+      results?: Array<{ id: number; nickname?: string; region?: string; ok?: boolean; claimed?: string[]; unverified?: number; skipped?: string[]; error?: string }>
+      skippedEnterprise?: number
+      error?: string
+    }>('/workbuddy/tasks/sweep', opts),
   /**
    * 成长中心（**只读**）。一次打 5 个上游只读端点，所以只在用户点开时调，
    * 不进任何轮询。`id` 指定账号；不传用该区域第一个可用账号。
@@ -445,6 +573,13 @@ export const workbuddyApi = {
     if (opts.id) q.push(`id=${opts.id}`)
     const qs = q.length ? '?' + q.join('&') : ''
     return client.get<WorkBuddyGrowth>(`/workbuddy/growth${qs}`)
+  },
+  usageOfficial: (opts: { hours?: number; region?: 'cn' | 'intl' } = {}) => {
+    const q: string[] = []
+    if (opts.hours) q.push(`hours=${opts.hours}`)
+    if (opts.region) q.push(`region=${opts.region}`)
+    const qs = q.length ? '?' + q.join('&') : ''
+    return client.get<WorkBuddyUsageOfficial>(`/workbuddy/usage-official${qs}`)
   },
   credits: (region?: 'cn' | 'intl', uids?: number[]) =>
     client.get<{
@@ -497,4 +632,33 @@ export const workbuddyApi = {
   removeAccount: (id: number) => client.delete(`/workbuddy/accounts/${id}`),
   patchAccount: (id: number, fields: { enabled?: boolean; nickname?: string; proxy?: string; group?: string }) =>
     client.patch<{ ok: boolean; proxy?: string | null; account?: WorkBuddyAccount }>(`/workbuddy/accounts/${id}`, fields),
+
+  // ---- 模型规则（批次十二/十三，misakano modelrules.go 移植） ----
+  // 语义：deny 黑名单 / allow 白名单，多规则并集 + deny 优先；模型名可带
+  // cn:/global: 前缀（裸名两域命中）；allow 在账号所属域零命中视作没挂。
+  // 全部候选被拦 → 网关回 400 model_not_allowed（规则不会自愈，不回 503）。
+  modelRules: (opts: { accountId?: number; model?: string } = {}) => {
+    const q: string[] = []
+    if (opts.accountId) q.push(`account_id=${opts.accountId}`)
+    if (opts.model) q.push(`model=${encodeURIComponent(opts.model)}`)
+    const qs = q.length ? '?' + q.join('&') : ''
+    return client.get<WorkBuddyModelRulesView>(`/workbuddy/model-rules${qs}`)
+  },
+  saveModelRule: (rule: { id?: string; name: string; mode: 'deny' | 'allow'; models: string[]; note?: string }) =>
+    client.post<{ ok: boolean; rule?: WorkBuddyModelRule; error?: string }>('/workbuddy/model-rules', { rule }),
+  deleteModelRule: (id: string) =>
+    client.delete<{ ok: boolean; error?: string }>(`/workbuddy/model-rules/${id}`),
+  /** 设置某账号挂的规则集合（**整体替换**，空数组 = 全摘） */
+  assignModelRules: (accountId: number, ids: string[]) =>
+    client.post<{ ok: boolean; ids: string[]; error?: string }>('/workbuddy/model-rules/assign', {
+      account_id: accountId,
+      ids,
+    }),
+  /** 一条规则批量挂/摘到多账号（只增删这一条，其余规则原样保留；幂等） */
+  applyModelRule: (id: string, accountIds: number[], assigned: boolean) =>
+    client.post<{ ok: boolean; changed: number; error?: string }>('/workbuddy/model-rules/apply', {
+      id,
+      account_ids: accountIds,
+      assigned,
+    }),
 }

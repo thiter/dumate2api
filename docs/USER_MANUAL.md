@@ -40,16 +40,18 @@ DuMate2API 是运行在本机的**模型网关 + 进程管理器**，它把五�
 
 ### 2.1 前置条件
 
-- **Windows 10+**（依赖 PowerShell 进程查询、`%APPDATA%` 路径）
+- **Windows 10+** 或 **macOS / Linux**——网关本体与四条直连通道（千问 / TRAE / Qoder / WorkBuddy）是纯 Node，全平台可用
 - **Node.js >= 18**（网关零第三方依赖；前端构建与管理端登录器另有依赖）
 - 至少配置**一条通道**的凭证（任一通道不可用不会阻断网关启动）
+
+**平台边界**：唯一 Windows 专属的是「桌面后端链路」（`DUMATE_DUMATE_SOURCE=auto/desktop`，拉起 `dumate-main-server.exe`）。macOS / Linux 没有该客户端安装包，默认走**网页凭证链路**不受影响；管理端「登录态」页在该平台会明确标注「桌面客户端仅支持 Windows」，不会给出 `D:\` 假路径。进程探测（`src/discovery.js`）在 macOS / Linux 走 `ps` + `lsof`，不依赖 PowerShell。
 
 ### 2.2 启动
 
 ```bash
 git clone <repo-url> && cd dumate2api
 npm install          # 安装依赖（playwright-core 等管理端所需）
-npm start            # 网关 :9080，自动拉起 DuMate 后端 :8980
+npm start            # 网关 :9080（默认网页凭证链路，不拉起桌面后端；设 DUMATE_DUMATE_SOURCE=auto 才启用桌面链路）
 npm run admin        # 管理端 :9081（另开终端）
 ```
 
@@ -58,22 +60,30 @@ npm run admin        # 管理端 :9081（另开终端）
 | 脚本 | 作用 |
 |---|---|
 | `start.bat` | 启动网关 + 后端 |
-| `start-dev.bat` | 启动开发网关 :9082 + 管理端 :9083（日常开发用） |
-| `start-stable.bat` | 启动稳定版快照 :9080（对外服务用，**必须经它启动**） |
+| `start-dev.bat` | 启动网关 :9080 + 管理端 :9081（单窗口，日常用） |
 | `start-web-gateway.bat` | 启动网页凭证独立网关 :9084 |
 | `stop.bat` | 停止网关进程树（不动 DuMate GUI 与 cc-switch） |
 | `restart.bat` | 重启 |
+
+一键脚本（macOS / Linux）：
+
+| 脚本 | 作用 |
+|---|---|
+| `./start.sh` | 后台启动网关 :9080 + 管理端 :9081（幂等：端口已在监听则跳过；日志与 PID 落 `data/`） |
+| `./start.sh --foreground` | 前台启动网关，日志直接打终端，Ctrl+C 停止 |
+| `./stop.sh` | 停止网关 + 管理端（先按 PID 文件，再按端口兜底；不动其它进程） |
+| `./restart.sh` | 先停后起 |
 
 ### 2.3 端口一览
 
 | 端口 | 进程 | 说明 |
 |---|---|---|
-| 9080 | 稳定版网关 | 对外长期服务 |
-| 9081 | 管理端（默认） | `npm run admin` |
-| 9082 | 开发网关 | 开发调试 |
-| 9083 | 开发管理端 | 与 9082 配套，`start-dev.bat` |
-| 9084 | 网页凭证网关 | 多账号轮换跑模型 |
+| 9080 | 网关 | 对外服务（OpenAI / Anthropic / Google） |
+| 9081 | 管理端 | `npm run admin` / `start-dev.bat` |
+| 9084 | 网页凭证网关 | 多账号轮换跑模型（按需启动） |
 | 8980 | DuMate 后端 | 网关自动拉起，无需手动管理 |
+
+> 2026-11 起端口统一：不再有「稳定 9080 / 开发 9082」双轨，`stable/` 快照已删除。要并行跑第二个实例时才用 `DUMATE2API_PORT` / `DUMATE_ADMIN_PORT` 显式错开。
 
 ---
 
@@ -82,14 +92,14 @@ npm run admin        # 管理端 :9081（另开终端）
 ### 3.1 登录管理端
 
 1. 首次启动管理端时，终端会打印**随机生成的管理员口令**（只显示这一次，请立即保存）。
-2. 浏览器打开 `http://127.0.0.1:9081`（或开发实例 9083），用 `admin` + 该口令登录。
+2. 浏览器打开 `http://127.0.0.1:9081`，用 `admin` + 该口令登录。
 3. 忘记口令时可重设：
    ```bash
    node src/admin/server.js --reset-admin --password=你的新口令
    ```
    重设后其它已登录会话会被踢下线。
 
-> **开发实例注意**：启动管理端时要带 `DUMATE_ADMIN_GATEWAY_PORT=9082`，否则界面读的是 9080（可能没启动）的数据。
+> 管理端默认读 9080 网关，端口已统一，无需再设 `DUMATE_ADMIN_GATEWAY_PORT`。
 
 ### 3.2 配置各通道账号
 
@@ -151,6 +161,16 @@ TRAE / Qoder / WorkBuddy 还有**区域视图**（顶栏「国内版 / 国际版
 
 ### 登录态 / 各通道账号
 千问、TRAE、Qoder 的账号管理：查看 token 有效期、添加/删除账号、指定主账号（千问）、多账号切换。**refresh token 已过期的账号会标橙提示**——access token 到期后无法自动续期，需要重新登录。
+
+### 账号导入导出（换机 / 多实例迁移）
+**在「账号管理」页底部的「导入 / 导出」卡**（admin 专属，五条通道都有）。默认只处理当前通道，卡上另有「导出全部通道」按钮用于一次带走所有号。
+
+- **导出**：单通道或全部通道；文件含 cookie / refresh token **明文**，按密码级保管（不要进仓库）。导出动作落管理审计（只记通道与条数）。
+- **导入**：按业务键 upsert——搭子按 BDUSS 尾号，直连通道按 `uid` + 区域。`id` 一律重新分配，所以**不要**直接拷 `data/*-accounts.json`（会撞号，改一个号会改到别人身上）。
+- **冲突策略**：`跳过`（默认，只补新号）/ `覆盖`（源机换过 token 时才用）。
+- **已过期凭证**：导入结果里单列「N 个凭证已过期」，需重新登录该账号才能用——迁移本身没错，是号老了。
+- **不搬的字段**：`id`、`lastError`、`lastErrorAt`。错误状态属于源机此刻，搬过来会把早已自愈的故障当成当前的。
+- 与「账户管理 → 导出配置备份」分工不同：那个搬**配置**（模型映射 / key / 用户表），这个搬**账号凭证**。
 
 ### API Key
 密钥的创建、白名单/通道绑定配置、用量统计（按通道分开计数）。
@@ -290,7 +310,7 @@ Anthropic 协议接入 `http://127.0.0.1:9080`（裸路径 `/messages` 已支持
 | `DUMATE_REQUIRE_KEY` | 关闭 | 设 `1` 启用 API Key 校验。**对外暴露必须打开** |
 | `DUMATE_DUMATE_SOURCE` | `auto` | 设 `web` = 搭子只用网页凭证，不需要装客户端 |
 | `DUMATE_WEB_FALLBACK` | 开启 | 设 `0` 关闭「桌面失效回落网页池」 |
-| `DUMATE_ADMIN_PORT` / `_GATEWAY_PORT` | `9081` / `9080` | 管理端监听 / 读哪个网关（开发实例设 `9082`） |
+| `DUMATE_ADMIN_PORT` / `_GATEWAY_PORT` | `9081` / `9080` | 管理端监听 / 读哪个网关（默认即对；多实例时才需错开） |
 | `DUMATE_ADMIN_DATA` | `<repo>/data` | 数据目录，管理端与网关**必须一致** |
 | `DUMATE_QWENWORK_AUTOSTART` / `DUMATE_TRAEWORK_AUTOSTART` | `auto` | 设 `off` 关闭对应通道 |
 | `DUMATE_QWENWORK_USE_WASM` | 本地签名 | 设 `1` 切回官方 wasm 签名（退路，需装千问客户端） |
@@ -309,7 +329,8 @@ Anthropic 协议接入 `http://127.0.0.1:9080`（裸路径 `/messages` 已支持
 node test/probe-oai.js      # 只打 OpenAI 协议，原始 SSE 打到终端
 node test/probe-anth.js     # 只打 Anthropic 协议
 node test/verify-ccswitch.js  # Codex / Claude / 裸路径 / 模型映射四条链路
-npm test                    # 冒烟测试 32 项（需网关在线）
+npm test                    # 离线单测（不需要任何运行中的服务）
+npm run test:smoke          # 冒烟测试（需网关在线，打 9080）
 ```
 
 各通道离线自测（不开管理端）：

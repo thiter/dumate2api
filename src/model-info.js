@@ -453,7 +453,7 @@ const fmtCtx = (n) => {
  * **自己拉而不是读快照**：快照由网关进程写入，管理端进程看不到。
  * 取不到时回落静态表（rate 给 null，如实标「无此数据」，不估算）。
  */
-async function qoderRows({ region = '' } = {}) {
+async function qoderRows({ region = '', now = Date.now() } = {}) {
   const constants = require('./qoder/constants');
   const budget = require('./budget');
   // 区域视图（2026-11-03 页面区分）：指定区域时**跳过快照直接拉**——
@@ -481,10 +481,26 @@ async function qoderRows({ region = '' } = {}) {
   // 两种形状都要接受：session.fetchModels 给的是归一化形状（rate/contextWindow），
   // 而 setQoderModels 可能收到原始上游形状（price_factor/max_input_tokens）。
   // 只认一种会让其中一条路径静默给出 null。
+  // 活动模型补充（issue #9）：动态表不含官方限时活动模型（HungerG 等），管理端
+  // 模型页与 chatlab 都吃本函数，也要能看到。双区都追加（2026-11-29 用户真机
+  // 观察国内版应用同样提供）；**先 concat 出新数组**——qoderModelsCache 是共享
+  // 引用，就地 push 会污染缓存让下次快照式读取变长。
+  if (fromUpstream && list) {
+    const have = new Set(list.map((m) => m.key));
+    const extra = require('./qoder/catalog').supplementRows({ now }).filter((s) => !have.has(s.key));
+    if (extra.length) list = list.concat(extra);
+  }
   const items = fromUpstream && list
     ? list.map((m) => ({
       key: m.key,
       name: m.name || m.display_name || m.key,
+      // P0-2：状态原样透出。上游 enable=false 的模型**管理端照样列出**
+      // （灰显 + 原因），只是 /v1/models 不给客户端——两张表口径不同是故意的：
+      // 运维要看到「这个模型为什么没了」，客户端只该看到能用的。
+      status: m.status || (m.enable === false ? 'disabled' : 'active'),
+      disabledReason: m.disabledReason || '',
+      retiredCandidate: false,
+      aliasOf: m.aliasOf || '',
       rate: typeof m.rate === 'number' ? m.rate : (typeof m.price_factor === 'number' ? m.price_factor : null),
       // 原价倍率：免费/错峰模型的 price_factor 会是 0（实测 qfmodel=0、
       // original_price_factor=0.1），只显示 rate 会被读成「不扣费」
@@ -514,11 +530,31 @@ async function qoderRows({ region = '' } = {}) {
       isFree: m.isFree === true || m.is_free === true,
       // 错峰优惠（上游 promotion，session.fetchModels 已归一化）
       promotion: m.promotion && typeof m.promotion === 'object' ? m.promotion : null,
+      // 活动模型补充标记与截止文案（issue #9）：透传给最终行，来源与备注都靠它
+      supplement: m.supplement === true,
+      freeUntilText: typeof m.freeUntilText === 'string' ? m.freeUntilText : '',
     }))
-    : constants.FALLBACK_MODELS.map((k) => ({
-      key: k, name: k, rate: null, rateOriginal: null, ctx: null,
-      reasoning: false, multimodal: false, isFree: false, promotion: null,
-    }));
+    // P0-2：兜底行从 catalog 快照派生（带 retiredCandidate 状态与原因）。
+    // **不删条目**——第三方清单不是真机证据，只标候选，管理端灰显提示。
+    : (() => {
+      let rows = [];
+      try { rows = require('./qoder/catalog').loadSnapshot(); } catch (e) { rows = []; }
+      if (!rows.length) {
+        return constants.FALLBACK_MODELS.map((k) => ({
+          key: k, name: k, rate: null, rateOriginal: null, ctx: null,
+          reasoning: false, multimodal: false, isFree: false, promotion: null,
+          status: 'active', disabledReason: '', retiredCandidate: false, aliasOf: '',
+        }));
+      }
+      return rows.map((r) => ({
+        key: r.key, name: r.key, rate: null, rateOriginal: null, ctx: null,
+        reasoning: false, multimodal: false, isFree: false, promotion: null,
+        status: r.retiredCandidate ? 'retired_candidate' : 'active',
+        disabledReason: r.reason || '',
+        retiredCandidate: !!r.retiredCandidate,
+        aliasOf: '',
+      }));
+    })();
   return items.map((m) => ({
     id: m.key,
     name: m.name || m.key,
@@ -528,6 +564,14 @@ async function qoderRows({ region = '' } = {}) {
     channel: 'qoder',
     native: true,
     target: m.key,
+    // P0-2：状态（active / disabled / retired_candidate）与目录来源。
+    // 界面据此灰显 + 给原因；调用方据此决定要不要在复制片段里出现。
+    status: m.status || 'active',
+    disabledReason: m.disabledReason || '',
+    retiredCandidate: !!m.retiredCandidate,
+    aliasOf: m.aliasOf || '',
+    // 活动模型补充条目自带来源标记——不能因为它拼在动态表后面就标 upstream
+    catalogSource: m.supplement ? 'supplement' : (fromUpstream ? 'upstream' : 'snapshot'),
     // 倍率是相对值（price_factor），不是积分绝对值——与 TRAE 同理
     rate: typeof m.rate === 'number' ? m.rate : null,
     rateSource: typeof m.rate === 'number' ? 'upstream' : null,
@@ -560,6 +604,8 @@ async function qoderRows({ region = '' } = {}) {
       Array.isArray(m.tiers) && m.tiers.length > 1 ? `可选 ${m.tiers.map(fmtCtx).join(' / ')}` : '',
       (typeof m.rate === 'number' && m.rate <= 0.1) ? '低倍率，适合开发调试' : '',
       (m.offPeak && m.offPeak.window) ? `错峰 ${m.offPeak.window}${m.offPeak.discountFactor != null ? `（×${m.offPeak.discountFactor}）` : ''}` : '',
+      // 活动模型（issue #9）：标注免费窗口截止时刻，过期数字比缺失更害人
+      (m.supplement && m.freeUntilText) ? `官方活动模型，免费至 ${m.freeUntilText}` : '',
     ].filter(Boolean).join('；'),
   }));
 }

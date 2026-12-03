@@ -107,12 +107,65 @@ async function fetchPoints(opts = {}) {
   }
 
   const port = await discovery.discoverPort();
-  if (!port) return { ok: false, error: 'upstream not found' };
 
-  const [overview, remaining] = await Promise.all([
-    upstreamJSON(port, '/api/dumate/points/quota_overview'),
-    upstreamJSON(port, '/api/dumate/points/remaining'),
-  ]);
+  // 桌面后端（8980）不可用时回落到网页凭证池。
+  //
+  // 为什么必须有这条：DUMATE_DUMATE_SOURCE=web（默认）的部署根本不跑桌面后端，
+  // 但积分数据照样能从网页账号拿到——仪表盘的「积分余额」卡走的就是这条路。
+  // 原先这里只认桌面链路，于是在纯网页部署下模型页恒显示「取不到搭子积分」，
+  // 而同一份数据在仪表盘上却是好的。
+  let overview;
+  let remaining = { ok: false, data: null };
+  let viaWeb = false;
+  let webAccount = null;
+  if (port) {
+    [overview, remaining] = await Promise.all([
+      upstreamJSON(port, '/api/dumate/points/quota_overview'),
+      upstreamJSON(port, '/api/dumate/points/remaining'),
+    ]);
+  } else {
+    const web = require('../../dumate-web');
+    const accounts = require('../../accounts');
+    const list = (accounts.load().accounts || []).filter((a) => a.enabled !== false && a.cookie);
+    // 优先用有余额快照的那个；否则第一个。单账号即可代表「这份额度」——
+    // 多账号的合计口径在 /web-accounts/dashboard 的 summary 里，那是另一回事。
+    webAccount = list.slice().sort((a, b) => ((b.points && b.points.left) || 0) - ((a.points && a.points.left) || 0))[0] || null;
+    if (!webAccount) return { ok: false, error: 'upstream not found（无桌面后端，也没有网页账号）' };
+    let agent;
+    try { agent = web.agentFor(webAccount); } catch (e) { agent = undefined; }
+    const r = await web.api.quotaOverview(webAccount.cookie, agent ? { agent } : {});
+    if (!r.ok) return { ok: false, error: r.error || 'web upstream error' };
+    // **网页接口返回的是已解析好的结构**（total / used / left / packages 直接
+    // 在顶层，字段名与桌面链路的 totalPoints/usedPoints 不同），不是
+    // {success, result} 信封。所以这里直接构造最终形状，不走下面的
+    // 「信封 → packages 解析」分支。
+    const { packages: pkgs, expiring: exp, sources: srcs, daily_grant: daily, expired_unused: expUnused } =
+      pointsAgg.aggregate((r.packages || []).map((p) => ({ ...p, kind: p.kind || 'incremental' })));
+    const webResult = {
+      ok: true,
+      data: {
+        subscribed: !!r.subscribed,
+        total: r.total,
+        used: r.used,
+        left: r.left,
+        has_remaining: r.left > 0,
+        throttled: !!r.throttled,
+        throttle_reason: '',
+        packages: pkgs,
+        expiring: exp,
+        sources: srcs,
+        daily_grant: daily,
+        expired_unused: expUnused,
+        upstream_port: null,
+        account_id: String(webAccount.id),
+        account_name: `${require('../../accounts').displayName(webAccount)}（网页凭证）`,
+        via: 'web',
+        fetched_at: Date.now(),
+      },
+    };
+    cache = { at: Date.now(), data: webResult.data };
+    return webResult;
+  }
 
   if (!overview.ok || !overview.data || !overview.data.success) {
     return { ok: false, error: (overview.data && overview.data.message) || overview.error || 'upstream error' };
@@ -166,14 +219,23 @@ async function fetchPoints(opts = {}) {
       expired_unused: expUnused,
       upstream_port: port,
       // 前端用账号 ID 做切换，网页账号用数字 id，这里给个不会撞的字符串
-      account_id: 'local',
-      account_name: '本地后端（桌面凭证）',
+      account_id: viaWeb ? String(webAccount.id) : 'local',
+      account_name: viaWeb
+        ? `${require('../../accounts').displayName(webAccount)}（网页凭证）`
+        : '本地后端（桌面凭证）',
+      // 数据来源：桌面后端 / 网页凭证。界面据此显示，避免把网页数据
+      // 误认为桌面链路的读数
+      via: viaWeb ? 'web' : 'desktop',
       fetched_at: Date.now(),
     },
   };
   cache = { at: Date.now(), data: result.data };
   return result;
 }
+
+// 立即观测一轮的全局单飞：观测是逐账号限速的慢动作（每个账号一次真实
+// 上游查询），并发两轮除了加倍上游压力没有任何收益。
+let observeInFlight = false;
 
 const routes = [
   {
@@ -279,6 +341,46 @@ const routes = [
       });
       require('../auth').audit('admin', 'balance_rate_read', q('account') || 'all', `窗口 ${Math.round(r.window_ms / 3600000)}h`);
       return sendJSON(res, 200, { ok: true, ...r });
+    },
+  },
+  {
+    // 立即观测一轮全账号余额（2026-11-29）：只跑 keepalive 的余额相位——
+    // 复用五通道的 balance() 适配器与限速装配，不做 token 刷新、不做签到。
+    // 背景：趋势页画的是观测流水（balance-hist 账本），观测只在保活/签到/
+    // 手动刷新时写入；保活排程未开、又没人手动刷新时账本是空的，页面只能
+    // 如实显示「窗口内没有余额观测」。这个端点给一个不依赖排程的观测入口，
+    // 把「当前余额」变成第一行流水（首见写 delta=null 基线），曲线从此有起点。
+    // 查余额是只读动作：不打模型、不消耗积分。
+    method: 'POST',
+    path: '/balance-observe',
+    handler: async ({ res }) => {
+      if (observeInFlight) return sendJSON(res, 429, { error: 'observe_in_progress' });
+      observeInFlight = true;
+      try {
+        const ka = require('../../keepalive').internals;
+        const units = [];
+        for (const ad of ka.builtinAdapters()) {
+          let list;
+          try { list = ad.list() || []; } catch (e) { continue; }   // 单通道读失败不影响其余
+          for (const a of list) units.push({ ad, a, uid: ad.uid(a), name: ad.name(a) });
+        }
+        const rows = units.length
+          ? await ka.balancePhase(units, { sem_cap: 2, per_account_delay_ms: 400 }, ka.makeToken())
+          : [];
+        const observed = rows.filter((r) => r && r.ok).length;
+        require('../auth').audit('admin', 'balance_observe', 'all', `${observed}/${rows.length} 账号`);
+        return sendJSON(res, 200, {
+          ok: true,
+          observed,
+          total: rows.length,
+          // 失败账号如实逐个报出（channel/name/error），不让部分失败被总数掩盖
+          failed: rows.filter((r) => r && !r.ok).map((r) => ({ channel: r.channel, name: r.name, error: r.error || '' })),
+        });
+      } catch (e) {
+        return sendJSON(res, 500, { error: e.message });
+      } finally {
+        observeInFlight = false;
+      }
     },
   },
 ];

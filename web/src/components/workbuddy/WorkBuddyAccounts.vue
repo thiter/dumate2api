@@ -3,8 +3,9 @@
     <PageHeader title="账号管理" :sub="subText">
       <template #actions>
         <!-- 分组筛选（M2.4）：选中组后一键签到只作用于该组，卡片列表同步收窄 -->
-        <a-select
+        <LabSelect
           v-if="groupOptions.length"
+          label="分组筛选"
           v-model:value="groupFilter"
           size="small"
           style="width: 132px"
@@ -14,20 +15,29 @@
         />
         <!-- 排序作用于**全量**再切页（P2-9）：先切页再排序会让每页各自成序，
              翻页时账号顺序乱跳。选项里的升/降序也按「全量口径」命名 -->
-        <a-select
+        <LabSelect
+          label="排序方式"
           v-model:value="sortMode"
           size="small"
           style="width: 128px"
           :options="sortOptions"
         />
-        <a-button size="small" class="ghost-btn" :loading="loading" :disabled="!enabledCount" @click="checkinAll">
+        <a-button size="small" class="ghost-btn" :loading="loading" :disabled="readonly || !enabledCount" @click="checkinAll">
           {{ groupFilter ? `签到「${groupFilter}」组` : '一键签到' }}
         </a-button>
+        <!-- 成长任务补领（/tasks/sweep）：accept 幂等报名 + claim 完成未领 +
+             连登兑换。后端 /tasks/* 一直在、界面此前没有入口（2026-11-29 补）。
+             按结果提示要带「企业号跳过」——那是后端闸门，不是失败。 -->
+        <a-popconfirm v-if="!isIntl" title="一次性报名并领取全部可领奖励（不可撤回）？" @confirm="sweepTasks">
+          <a-button size="small" class="ghost-btn" :loading="tasksSweepLoading">成长任务补领</a-button>
+        </a-popconfirm>
+        <TrashButton channel="workbuddy" @restored="load" />
         <a-button size="small" class="ghost-btn" :loading="loading" @click="load">刷新</a-button>
-        <a-button type="primary" size="small" :loading="oauthLoading" :disabled="oauthPolling" @click="startOauthLogin">
+        <AccountTransferCard v-if="!readonly" @imported="load" />
+        <a-button v-if="!readonly" type="primary" size="small" :loading="oauthLoading" :disabled="oauthPolling" @click="startOauthLogin">
           浏览器登录
         </a-button>
-        <a-button size="small" @click="importOpen = true">导入账号</a-button>
+        <a-button v-if="!readonly" size="small" @click="importOpen = true">导入账号</a-button>
       </template>
     </PageHeader>
 
@@ -110,10 +120,15 @@
                     v-if="a.group"
                     color="geekblue"
                     class="ml-1 cursor-pointer"
+                    role="button"
+                    tabindex="0"
+                    :title="`查看分组「${a.group}」`"
                     @click="openGroup(a)"
+                    @keydown.enter.prevent="openGroup(a)"
+                    @keydown.space.prevent="openGroup(a)"
                   >{{ a.group }}</a-tag>
                   <!-- 改名：后端 PATCH 支持 nickname，此前一直没有入口 -->
-                  <a-button type="text" size="small" class="ml-1" style="padding: 0 4px" @click="openRename(a)">
+                  <a-button type="text" size="small" class="ml-1" style="padding: 0 4px" aria-label="改名" title="改名" @click="openRename(a)">
                     <EditOutlined />
                   </a-button>
                 </div>
@@ -125,8 +140,10 @@
                 </div>
               </div>
               <a-switch
+                :aria-label="`启用账号 ${a.nickname || a.uid || a.id}`"
                 size="small"
                 :checked="a.enabled"
+                :disabled="readonly"
                 @change="(v: boolean) => toggle(a, v)"
               />
             </div>
@@ -143,9 +160,11 @@
             <div class="mt-3 grid grid-cols-2 gap-2 text-sm">
               <div>
                 <div class="text-xs text-slate-400">剩余积分</div>
-                <div class="num">{{ creditOf(a.id)?.total ?? '—' }}</div>
+                <div class="num">{{ fmtCredit(creditOf(a.id)?.total) }}</div>
                 <!-- 临期包：不用点开详情就该看见的风险（已用完的包不算） -->
                 <div v-if="soonPackText(a)" class="text-xs text-orange-700">{{ soonPackText(a) }}</div>
+                <!-- 建议优先使用（批次二十一）：快照里全频道最早到期的那张卡 -->
+                <a-tag v-if="preferredOf(a.id)" color="purple" class="mt-1">建议优先使用</a-tag>
               </div>
               <div>
                 <div class="text-xs text-slate-400">今日签到</div>
@@ -169,9 +188,9 @@
             </div>
 
             <div class="mt-3 flex flex-wrap gap-1">
-              <a-button v-if="!isIntl" size="small" :loading="busy[a.id]" @click="checkin(a)">签到</a-button>
+              <a-button v-if="!readonly && !isIntl" size="small" :loading="busy[a.id]" @click="checkin(a)">签到</a-button>
               <a-button size="small" @click="openDetail(a)">详情</a-button>
-              <a-popconfirm title="确定删除这个账号？" @confirm="remove(a)">
+              <a-popconfirm v-if="!readonly" title="删除并移入回收站（30 天内可恢复）？" @confirm="remove(a)">
                 <a-button size="small" danger>删除</a-button>
               </a-popconfirm>
             </div>
@@ -189,7 +208,7 @@
                 <span class="font-mono">{{ a.proxy }}</span>
               </a-tag>
               <span v-else class="text-slate-400">直连</span>
-              <a-button type="text" size="small" style="padding: 0 4px" @click="openProxy(a)">
+              <a-button type="text" size="small" style="padding: 0 4px" aria-label="配置代理" title="配置代理" @click="openProxy(a)">
                 <EditOutlined />
               </a-button>
             </div>
@@ -198,7 +217,7 @@
               <span class="text-slate-400">分组</span>
               <span v-if="a.group" class="text-slate-500">{{ a.group }}</span>
               <span v-else class="text-slate-400">未分组</span>
-              <a-button type="text" size="small" style="padding: 0 4px" @click="openGroup(a)">
+              <a-button type="text" size="small" style="padding: 0 4px" aria-label="配置分组" title="配置分组" @click="openGroup(a)">
                 <EditOutlined />
               </a-button>
             </div>
@@ -291,10 +310,11 @@
             :class="packSoon(p) ? 'text-orange-700' : ''">
             <span>
               {{ p.name }}
-              <a-tag v-if="packSoon(p)" color="orange" class="ml-1" size="small">还剩 {{ packDaysLeft(p) }} 天</a-tag>
+              <a-tag v-if="p.renewable" color="blue" class="ml-1" size="small">按月刷新</a-tag>
+              <a-tag v-if="packSoon(p)" color="orange" class="ml-1" size="small">{{ remainText(p.expireAt) }}</a-tag>
             </span>
             <span class="num">
-              {{ p.remainPrecise != null ? p.remainPrecise : p.remain }}
+              {{ fmtCredit(p.remainPrecise ?? p.remain) }}
               <span class="text-slate-400">/ {{ p.size || '—' }}</span>
               <span class="text-slate-400 ml-2">{{ p.expireAt ? `到期 ${new Date(p.expireAt).toLocaleDateString('zh-CN')}` : '到期未知' }}</span>
             </span>
@@ -365,10 +385,11 @@
          三块都是**运行期配置**：保存即生效，网关下一次判定/选号就按新值走。
          纪律：开关一律配外部文字标签（小尺寸 a-switch 不渲染 checked-children，
          两个外观相同的开关并排会看起来只有一个——CLAUDE.md 已记） -->
-    <a-card title="自动化与护栏" :bordered="false" class="mt-4">
+    <a-card title="自动化与护栏" :bordered="false">
       <template #extra>
         <span class="text-xs text-slate-400">保存即生效，无需重启</span>
       </template>
+      <a-alert v-if="automationErr" type="error" show-icon class="mb-3" :message="automationErr" />
       <a-row :gutter="[24, 16]">
         <!-- 自动签到 -->
         <a-col :xs="24" :lg="12">
@@ -385,19 +406,19 @@
               <span class="text-xs" :class="autock.enabled ? 'text-green-700' : 'text-slate-400'">
                 {{ autock.enabled ? '已开启' : '已关闭' }}
               </span>
-              <a-switch size="small" :checked="autock.enabled" :loading="autockSaving"
+              <a-switch size="small" aria-label="启用每日自动签到" :checked="autock.enabled" :loading="autockSaving"
                 @change="(v: boolean) => saveAutock({ enabled: v })" />
             </label>
           </div>
           <div class="mt-2 flex items-center gap-2 flex-wrap text-xs">
             <span class="text-slate-500">每日</span>
-            <a-input-number size="small" :min="0" :max="23" :value="autock.hour" style="width: 68px"
+            <a-input-number size="small" aria-label="自动签到时点（时）" :min="0" :max="23" :value="autock.hour" style="width: 68px"
               :disabled="autockSaving" @change="(v: any) => v != null && saveAutock({ hour: Number(v) })" />
             <span class="text-slate-500">:</span>
-            <a-input-number size="small" :min="0" :max="59" :value="autock.minute" style="width: 68px"
+            <a-input-number size="small" aria-label="自动签到时点（分）" :min="0" :max="59" :value="autock.minute" style="width: 68px"
               :disabled="autockSaving" @change="(v: any) => v != null && saveAutock({ minute: Number(v) })" />
             <span class="text-slate-500">+ 随机后延</span>
-            <a-input-number size="small" :min="0" :max="120" :value="autock.jitter_minutes" style="width: 72px"
+            <a-input-number size="small" aria-label="随机后延（分钟）" :min="0" :max="120" :value="autock.jitter_minutes" style="width: 72px"
               :disabled="autockSaving" @change="(v: any) => v != null && saveAutock({ jitter_minutes: Number(v) })" />
             <span class="text-slate-500">分钟</span>
             <a-button size="small" :loading="autockRunning" @click="runAutock">立即跑一轮</a-button>
@@ -445,13 +466,13 @@
               <span class="text-xs" :class="guard.enabled ? 'text-green-700' : 'text-slate-400'">
                 {{ guard.enabled ? '已开启' : '已关闭' }}
               </span>
-              <a-switch size="small" :checked="guard.enabled" :loading="guardSaving"
+              <a-switch size="small" aria-label="启用选号护栏" :checked="guard.enabled" :loading="guardSaving"
                 @change="(v: boolean) => saveGuard({ enabled: v })" />
             </label>
           </div>
           <div class="mt-2 flex items-center gap-2 text-xs">
             <span class="text-slate-500">阈值</span>
-            <a-input-number size="small" :min="0.01" :step="0.5" :value="guard.threshold" style="width: 96px"
+            <a-input-number size="small" aria-label="选号阈值（积分）" :min="0.01" :step="0.5" :value="guard.threshold" style="width: 96px"
               :disabled="guardSaving" @change="(v: any) => v != null && saveGuard({ threshold: Number(v) })" />
             <span class="text-slate-500">积分（低于它即跳过）</span>
           </div>
@@ -462,7 +483,7 @@
                否则「改了没反应」会被当成 bug。 -->
           <div class="mt-2 flex items-center gap-2 text-xs">
             <span class="text-slate-500">保底线</span>
-            <a-input-number size="small" :min="0" :step="10" :value="guard.creditFloor ?? 0" style="width: 96px"
+            <a-input-number size="small" aria-label="池层保留积分下限" :min="0" :step="10" :value="guard.creditFloor ?? 0" style="width: 96px"
               :disabled="guardSaving" @change="(v: any) => v != null && saveGuard({ creditFloor: Number(v) })" />
             <span class="text-slate-500">积分（0 = 关闭）</span>
             <span
@@ -488,24 +509,24 @@
           <div class="mt-2 grid grid-cols-2 gap-2 text-xs">
             <label class="flex items-center gap-1">
               <span class="text-slate-500 w-20">触发账号数</span>
-              <a-input-number size="small" :min="1" :max="50" :value="restr.waveMin"
+              <a-input-number size="small" aria-label="触发账号数" :min="1" :max="50" :value="restr.waveMin"
                 :disabled="restrSaving" @change="(v: any) => v != null && saveRestr({ waveMin: Number(v) })" />
             </label>
             <label class="flex items-center gap-1">
               <span class="text-slate-500 w-20">判定窗口</span>
-              <a-input-number size="small" :min="0" :max="86400" :value="restr.waveWindowSec"
+              <a-input-number size="small" aria-label="判定窗口（秒）" :min="0" :max="86400" :value="restr.waveWindowSec"
                 :disabled="restrSaving" @change="(v: any) => v != null && saveRestr({ waveWindowSec: Number(v) })" />
               <span class="text-slate-400">秒</span>
             </label>
             <label class="flex items-center gap-1">
               <span class="text-slate-500 w-20">暂停时长</span>
-              <a-input-number size="small" :min="0" :max="86400" :value="restr.holdSeconds"
+              <a-input-number size="small" aria-label="暂停时长（秒）" :min="0" :max="86400" :value="restr.holdSeconds"
                 :disabled="restrSaving" @change="(v: any) => v != null && saveRestr({ holdSeconds: Number(v) })" />
               <span class="text-slate-400">秒</span>
             </label>
             <label class="flex items-center gap-1">
               <span class="text-slate-500 w-20">受限换号数</span>
-              <a-input-number size="small" :min="0" :max="20" :value="restr.restrictedRotateMax"
+              <a-input-number size="small" aria-label="受限换号数" :min="0" :max="20" :value="restr.restrictedRotateMax"
                 :disabled="restrSaving" @change="(v: any) => v != null && saveRestr({ restrictedRotateMax: Number(v) })" />
             </label>
           </div>
@@ -533,13 +554,13 @@
               <span class="text-xs" :class="bref.enabled ? 'text-green-700' : 'text-slate-400'">
                 {{ bref.enabled ? '已开启' : '已关闭' }}
               </span>
-              <a-switch size="small" :checked="bref.enabled" :loading="brefSaving"
+              <a-switch size="small" aria-label="启用余额巡检" :checked="bref.enabled" :loading="brefSaving"
                 @change="(v: boolean) => saveBref({ enabled: v })" />
             </label>
           </div>
           <div class="mt-2 flex items-center gap-2 flex-wrap text-xs">
             <span class="text-slate-500">每</span>
-            <a-input-number size="small" :min="0" :max="1440" :value="bref.minutes" style="width: 84px"
+            <a-input-number size="small" aria-label="余额巡检间隔（分钟）" :min="0" :max="1440" :value="bref.minutes" style="width: 84px"
               :disabled="brefSaving" @change="(v: any) => v != null && saveBref({ minutes: Number(v) })" />
             <span class="text-slate-500">分钟</span>
             <a-button size="small" :loading="brefRunning" @click="runBref">立即巡检一轮</a-button>
@@ -704,7 +725,7 @@
     </a-card>
 
     <!-- 签到结果 -->
-    <a-alert v-if="checkinMsg" :type="checkinMsgType" show-icon class="mt-4" message="签到结果">
+    <a-alert v-if="checkinMsg" :type="checkinMsgType" show-icon message="签到结果">
       <template #description>
         <ul class="pl-4 mb-0 text-xs">
           <li v-for="(l, i) in checkinDetail" :key="i">{{ l }}</li>
@@ -718,26 +739,44 @@
 import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { App } from 'ant-design-vue'
 import { EditOutlined } from '@ant-design/icons-vue'
+import LabSelect from '@/components/LabSelect.vue'
 import PageHeader from '@/components/PageHeader.vue'
+import TrashButton from '@/components/TrashButton.vue'
+import AccountTransferCard from '@/components/AccountTransferCard.vue'
 import { channelStore, isWorkBuddy } from '@/stores/channel'
 import { regionStore, regionParam } from '@/stores/region'
+import { isAdmin } from '@/stores/auth'
 import { workbuddyApi } from '@/api/workbuddy'
 import type {
   WorkBuddyAccount, WorkBuddyCreditRow, WorkBuddyStatus, WorkBuddyRestrictionConfig, WorkBuddyAutoCheckin,
   WorkBuddyBusy, WorkBuddyGrowth,
 } from '@/api/workbuddy'
 import { lastErrorFresh, errorWhen, relTime, isStale } from '@/utils/lastError'
+import { useExpiring } from '@/utils/expiringBadge'
 import {
   DEFAULT_PAGE_SIZE, PAGE_SIZE_OPTIONS, clampPage, pageCount, pageSlice, sameSig, sortRows,
 } from '@/utils/paging'
 import type { RowSort } from '@/utils/paging'
+import { fmtTime, fmtNum } from '@/utils/format'
+import { remainText } from '@/utils/remain'
+
+// 时间戳格式化统一走 utils/format（原 dateText 与它同口径，24 小时制）
+const dateText = fmtTime
 
 const { message } = App.useApp()
+
+// viewer 只读：写按钮藏/禁（服务端本就 403，UI 不再亮着误导）
+const readonly = computed(() => !isAdmin.value)
 
 const status = ref<WorkBuddyStatus | null>(null)
 const credits = ref<{ count: number; rows: WorkBuddyCreditRow[] } | null>(null)
 const loading = ref(false)
 const rows = computed(() => status.value?.rows ?? [])
+
+// 临期角标（批次二十一）：workbuddy 卡片本就显示临期包金额（soonPackText），
+// 这里只补两样——「建议优先使用」标记（快照首个临期账号）与装载；排序已有
+// 「最快到期」模式（paging.ts 的 expiring），不重复造
+const { preferredOf, loadExpiring } = useExpiring('workbuddy')
 // 分组筛选（M2.4）：空 = 全部。列表、计数、一键签到范围都跟着收窄
 const groupFilter = ref<string>('')
 const filteredRows = computed(() =>
@@ -819,6 +858,10 @@ function creditOf(id: number): WorkBuddyCreditRow | undefined {
   return credits.value?.rows.find((r) => r.id === id)
 }
 
+// 套餐余额两位小数千分位：上游余额是浮点（"1569.42"），累加会露
+// 1569.4200000000001 长尾——与下方 soonPackText 的口径一致
+const fmtCredit = (n: number | null | undefined) => fmtNum(n)
+
 function checkinColor(a: WorkBuddyAccount) {
   const c = creditOf(a.id)
   if (!c || c.checkedIn == null) return 'default'
@@ -839,11 +882,10 @@ function tokenExpired(a: WorkBuddyAccount) {
 
 // ---- 套餐包临期（与积分明细页同口径：7 天窗口，已用完的包不算）----
 const packSoon = (p: NonNullable<WorkBuddyCreditRow['packages']>[number]) => {
+  if (p.renewable) return false // 月度刷新池：到期是刷新点不是作废点（与仪表盘同判据）
   const now = Date.now()
   return !!(p.expireAt && p.expireAt > now && p.expireAt <= now + 7 * 86400000 && p.remain > 0)
 }
-const packDaysLeft = (p: NonNullable<WorkBuddyCreditRow['packages']>[number]) =>
-  p.expireAt ? Math.max(0, Math.ceil((p.expireAt - Date.now()) / 86400000)) : 0
 
 function soonPackText(a: WorkBuddyAccount): string {
   const c = creditOf(a.id)
@@ -853,7 +895,7 @@ function soonPackText(a: WorkBuddyAccount): string {
   const sum = soon.reduce((s, p) => s + (p.remainPrecise != null ? p.remainPrecise : p.remain), 0)
   // 精确余额是浮点（上游 "1569.42"），直接插值会渲染成 1569.4200000000001——
   // 截图里就是这么露出来的。留两位小数并按千分位分组。
-  const text = sum.toLocaleString('zh-CN', { minimumFractionDigits: 0, maximumFractionDigits: 2 })
+  const text = fmtNum(sum)
   return `${soon.length} 个包 7 天内到期（${text}）`
 }
 
@@ -940,13 +982,14 @@ async function doSaveGroup() {
   }
 }
 
-const dateText = (ts: number) => new Date(ts).toLocaleString('zh-CN', { hour12: false })
+
 
 // ---- 自动化与护栏（P0-1 / P1-6 / P2-11）：三块运行期配置 ----
 const autock = reactive<WorkBuddyAutoCheckin>({
   enabled: false, hour: 0, minute: 0, jitter_minutes: 10, per_account_delay_ms: 2000,
   last_run_at: null, last_result: null, next_run_at: null, running: false,
 })
+const automationErr = ref('')
 const autockSaving = ref(false)
 const autockRunning = ref(false)
 const guard = reactive({ enabled: false, threshold: 1, creditFloor: 0 })
@@ -1061,6 +1104,10 @@ async function loadAutomation() {
     workbuddyApi.restrictionConfig().catch(() => null),
     workbuddyApi.balanceRefresh().catch(() => null),
   ])
+  // 四个全挂 = 自动化面板显示的是「默认全关」的假象——用户会以为功能没开。
+  // 单个挂不算：只提示全挂这种「整块不可信」的情形
+  if (!a && !g && !rc && !br) automationErr.value = '自动签到 / 护栏 / 连坐 / 余额刷新的配置全部读取失败，下面显示的是默认值，不是真实状态'
+  else automationErr.value = ''
   if (a) Object.assign(autock, a.data)
   if (g) {
     Object.assign(guard, g.data.config)
@@ -1092,6 +1139,9 @@ async function saveAutock(patch: { enabled?: boolean; hour?: number; minute?: nu
   }
 }
 
+// 卸载后停止轮询：20 × 1.5s 的循环不该在切走页面后继续打接口
+let alive = true
+
 async function runAutock() {
   autockRunning.value = true
   try {
@@ -1099,6 +1149,7 @@ async function runAutock() {
     // 触发式：结果靠轮询（一轮可能几秒到几十秒）
     for (let i = 0; i < 20; i++) {
       await new Promise((r) => setTimeout(r, 1500))
+      if (!alive) return // 已切走页面：循环到此为止
       await loadAutomation()
       if (!autock.running) break
     }
@@ -1226,6 +1277,7 @@ let loadSeq = 0
  */
 async function load(opts: { silent?: boolean; credits?: boolean } = {}) {
   const withCredits = opts.credits !== false
+  loadExpiring() // 独立数据源（临期快照），不阻塞账号列表
   // 只有**轮询**允许被在途请求挡掉：操作后的回落必须真的重新读，
   // 否则删了账号界面还挂着它（用户会以为删除失败）
   if (inFlight && opts.silent) return
@@ -1234,21 +1286,26 @@ async function load(opts: { silent?: boolean; credits?: boolean } = {}) {
   if (!opts.silent) loading.value = true
   try {
     const r = regionParam() as 'cn' | 'intl' | undefined
-    const [s, c] = await Promise.all([
-      workbuddyApi.status(r).catch((e: any) => ({
-        data: { ready: false, error: e?.message || '读取失败', accounts: 0, mode: 'multi' as const, modeNote: '', rows: [] },
-      })),
-      // 不取额度时给一个「占位」而不是让 c 为 undefined：后面的签名比较要能
-      // 区分「没取」与「取到了空」——用 undefined 会让 lastCreditsSnap 被写成
-      // undefined，下一次真取到时即使内容相同也会重画一次（无害但不准确）
-      withCredits ? workbuddyApi.credits(r).catch(() => ({ data: { count: 0, rows: [] } })) : null,
-    ])
+    // **status 先回先渲染**：/status 读本地账号文件，毫秒级；/credits 是每账号
+    // 打上游三个端点（签到状态 + 额度 + 档位），秒级到十几秒。原来 Promise.all
+    // 一起等，上游一慢整页挂骨架条 + 「共 0 个」+「额度尚未读取」，看起来像
+    // 没有账号（实测截图就是这副样子）。额度什么时候到什么时候填。
+    const creditsReq = withCredits
+      ? workbuddyApi.credits(r).catch(() => ({ data: { count: 0, rows: [] } }))
+      : null
+    const s = await workbuddyApi.status(r).catch((e: any) => ({
+      data: { ready: false, error: e?.message || '读取失败', accounts: 0, mode: 'multi' as const, modeNote: '', rows: [] },
+    }))
     if (seq !== loadSeq) return // 已有更新的请求发出，这次结果作废
     // 签名没变就不赋值：Vue 的依赖链整个不触发，DOM 一个节点都不动
     if (!sameSig(s.data, lastStatusSnap.value)) {
       lastStatusSnap.value = s.data
       status.value = s.data as WorkBuddyStatus
     }
+    // 列表已经可以渲染了：骨架条到此为止，不再等额度
+    loading.value = false
+    const c = await creditsReq
+    if (seq !== loadSeq) return
     if (c && !sameSig(c.data, lastCreditsSnap.value)) {
       lastCreditsSnap.value = c.data
       credits.value = c.data
@@ -1267,14 +1324,24 @@ async function load(opts: { silent?: boolean; credits?: boolean } = {}) {
 }
 
 async function toggle(a: WorkBuddyAccount, v: boolean) {
-  await workbuddyApi.patchAccount(a.id, { enabled: v })
-  await load()
+  try {
+    await workbuddyApi.patchAccount(a.id, { enabled: v })
+    await load()
+  } catch (e: any) {
+    // 失败要让开关回弹到真实状态（load 拿服务端数据覆盖）并说明原因
+    message.error(e?.response?.data?.error || e?.message || '切换失败')
+    await load()
+  }
 }
 
 async function remove(a: WorkBuddyAccount) {
-  await workbuddyApi.removeAccount(a.id)
-  message.success('已删除')
-  await load()
+  try {
+    await workbuddyApi.removeAccount(a.id)
+    message.success('已移入回收站（30 天内可恢复）')
+    await load()
+  } catch (e: any) {
+    message.error(e?.response?.data?.error || e?.message || '删除失败')
+  }
 }
 
 async function checkin(a: WorkBuddyAccount) {
@@ -1316,6 +1383,35 @@ function reportCheckin(list: any[]) {
   const failed = list.filter((r: any) => !r.ok && !r.unsupported).length
   checkinMsgType.value = failed ? (failed === list.length ? 'error' : 'warning') : 'success'
   checkinMsg.value = failed ? `${failed} 个失败` : '全部完成'
+}
+
+// 成长任务补领（/tasks/sweep）：对全部（或分组内）可用账号跑
+// 「accept 幂等报名 → claim 完成未领 → 连登兑换」。企业号被后端闸掉
+// （tasks.enterpriseBlocked），结果里如实带出，别读成失败。
+const tasksSweepLoading = ref(false)
+async function sweepTasks() {
+  tasksSweepLoading.value = true
+  try {
+    const { data } = await workbuddyApi.tasksSweep(groupFilter.value ? { group: groupFilter.value } : {})
+    if (data && data.ok === false) {
+      message.error(data.error || '补领失败')
+      return
+    }
+    const results = data?.results || []
+    const lines = results.map((r) => {
+      const name = r.nickname || `#${r.id}`
+      if (r.error) return `${name}：失败 — ${r.error}`
+      if (!r.ok) return `${name}：没有完成（${(r.skipped || []).length} 个跳过）`
+      const claimed = (r.claimed || []).length
+      return `${name}：领 ${claimed}${r.unverified ? `，未验证 ${r.unverified}` : ''}`
+    })
+    if (data?.skippedEnterprise) lines.push(`跳过 ${data.skippedEnterprise} 个企业号（后端闸门）`)
+    message.success(lines.length ? lines.join('；') : '没有需要补领的账号')
+  } catch (e: any) {
+    message.error(e?.response?.data?.error || '补领失败')
+  } finally {
+    tasksSweepLoading.value = false
+  }
 }
 
 async function doImportClient() {
@@ -1481,6 +1577,7 @@ watch(() => regionStore.current, () => {
   if (isWorkBuddy()) { load(); loadAutomation(); loadBusy(true) }
 })
 onBeforeUnmount(() => {
+  alive = false
   stopOauth()
   stopPoll()
   if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', onVisibility)

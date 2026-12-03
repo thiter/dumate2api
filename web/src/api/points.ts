@@ -1,3 +1,5 @@
+import client from '@/api/client'
+
 export interface PointsPackage {
   kind: 'subscription' | 'incremental'
   package_type: string
@@ -46,6 +48,9 @@ export interface PointsData {
   // 账号身份。本地后端固定为 'local'，用来区分于网页账号的数字 id。
   account_id?: string
   account_name?: string
+  // 数据来源：desktop=本地后端（桌面凭证），web=网页凭证。
+  // 网页链路下这是**单账号**口径，多账号合计在 /web-accounts/dashboard 的 summary。
+  via?: 'desktop' | 'web'
   fetched_at: number
   cached?: boolean
 }
@@ -112,4 +117,38 @@ export interface AllPointsData {
     total: number
     used: number
   }
+}
+
+// ---- 余额趋势（批次十九，后端 src/balance-hist.js + routes/points.js）----
+
+/** 余额流水行：delta=null 是基线行（首见建基线，不算变动）；变动行 delta 带符号双向 */
+export interface BalanceEvent {
+  ts: number
+  account: string
+  channel: string
+  balance: number
+  delta: number | null
+  before: number | null
+  after: number
+  source: string
+}
+
+export const balanceApi = {
+  /** 流水时间线（最新在前）。limit<=0 = 不限（配合 from/to 仍然早停有界） */
+  timeline: (params: { account?: string; from?: number; to?: number; limit?: number } = {}) => {
+    const q = new URLSearchParams()
+    if (params.account) q.set('account', params.account)
+    if (params.from) q.set('from', String(params.from))
+    if (params.to) q.set('to', String(params.to))
+    if (params.limit !== undefined) q.set('limit', String(params.limit))
+    return client.get<{ ok: boolean; rows: BalanceEvent[]; hasMore: boolean }>(`/points/balance-timeline?${q}`)
+  },
+
+  /** 立即观测一轮全账号余额：只查余额写流水（只读，不消耗积分），不做刷新/签到。
+   *  逐账号限速的慢动作，账号多时明显超过 axios 默认 30s，单独放宽超时。
+   *  失败路径（429 单飞 / 500 异常）回 { ok:false, error } */
+  observe: () =>
+    client.post<{ ok: boolean; observed: number; total: number; failed: { channel: string; name: string; error: string }[]; error?: string }>(
+      '/points/balance-observe', null, { timeout: 120000 },
+    ),
 }
