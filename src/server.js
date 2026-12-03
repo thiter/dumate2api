@@ -34,6 +34,22 @@ function resolveBudget(target, requested, model) {
   if (kind === 'qoder') return resolveQoderMaxTokens(requested);
   return resolveMaxTokens(requested, dumateCaps.capOf(model));
 }
+
+// 输出预算字段归一化（2026-11-23）：ZCode 3.19.1 等新一代客户端会同时发
+// max_tokens 与 max_completion_tokens（甚至只发后者），而搭子/千问/TRAE/Qoder
+// 的四个上游都只认 max_tokens——两个并存上游直接 400：
+//   "setting 'max_tokens' and 'max_completion_tokens' at the same time is not supported"
+// 在入口处统一收敛：把 max_completion_tokens 的值补进 max_tokens（仅当后者缺失），
+// 然后删除该字段。四个协议入口（chat / responses / anthropic / google）都调用。
+function normalizeTokenParams(body) {
+  if (!body || typeof body !== 'object') return body;
+  if (Object.prototype.hasOwnProperty.call(body, 'max_completion_tokens')) {
+    const v = body.max_completion_tokens;
+    if (body.max_tokens == null && v != null) body.max_tokens = v;
+    delete body.max_completion_tokens;
+  }
+  return body;
+}
 // 本次请求的搭子链路是否**云端**（网页凭证直打 dumate-svc）。只有云端链路
 // 才认桌面模型清单里的路由名——桌面链路把那些名字发给 8980 只会 404
 // （见 modelmap.mapModel 的注释）。
@@ -1757,6 +1773,7 @@ async function handleOpenAIChat(req, res) {
   } catch (e) {
     return sendJSON(res, 400, { error: { message: 'Invalid JSON body', type: 'invalid_request_error' } });
   }
+  normalizeTokenParams(reqBody);
 
   const info = reqlog.describeRequest(reqBody);
   req._logPath = '/v1/chat/completions';
@@ -2003,6 +2020,7 @@ async function handleGoogleGenerateContent(req, res, isStream, pathModel) {
     return sendJSON(res, 400, { error: { code: 400, message: 'Invalid JSON body', status: 'INVALID_ARGUMENT' } });
   }
 
+  normalizeTokenParams(googleReq);
   googleReq.stream = isStream;
   // Google 的模型名在 URL 路径上，body 里没有，埋点要显式带上
   const info = reqlog.describeRequest(googleReq, pathModel);
@@ -2141,6 +2159,7 @@ async function handleOpenAIResponses(req, res) {
   } catch (e) {
     return sendJSON(res, 400, { error: { message: 'Invalid JSON body', type: 'invalid_request_error' } });
   }
+  normalizeTokenParams(reqBody);
 
   const isStream = reqBody.stream !== false; // Codex 默认流式
   const info = reqlog.describeRequest(reqBody);
@@ -2253,6 +2272,7 @@ async function handleAnthropicMessages(req, res) {
   } catch (e) {
     return sendJSON(res, 400, { type: 'error', error: { type: 'invalid_request_error', message: 'Invalid JSON body' } });
   }
+  normalizeTokenParams(anthropicReq);
 
   const info = reqlog.describeRequest(anthropicReq);
   req._logPath = '/v1/messages';

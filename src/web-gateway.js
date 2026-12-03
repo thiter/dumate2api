@@ -18,6 +18,18 @@ const modelmap = require('./modelmap');
 const { anthropicToOpenAI, openAIToAnthropic, mapFinishReason } = require('./anthropic');
 const { resolveMaxTokens } = require('./budget');
 
+// 输出预算字段归一化（对齐 server.js）：ZCode 3.19.1 会同时发 max_tokens 与
+// max_completion_tokens，上游只认 max_tokens，两个并存 400。收敛后删多余字段。
+function normalizeTokenParams(body) {
+  if (!body || typeof body !== 'object') return body;
+  if (Object.prototype.hasOwnProperty.call(body, 'max_completion_tokens')) {
+    const v = body.max_completion_tokens;
+    if (body.max_tokens == null && v != null) body.max_tokens = v;
+    delete body.max_completion_tokens;
+  }
+  return body;
+}
+
 const PORT = parseInt(process.env.DUMATE_WEB_GATEWAY_PORT || '9084', 10);
 const HOST = process.env.DUMATE_WEB_GATEWAY_HOST || '127.0.0.1';
 // 与 9080 同款开关（P0-1）：DUMATE_REQUIRE_KEY=1 或设置 DUMATE2API_KEY 即启用
@@ -142,6 +154,7 @@ async function handleOpenAIChat(req, res) {
   } catch (e) {
     return sendJSON(res, 400, { error: { message: 'Invalid JSON body', type: 'invalid_request_error' } });
   }
+  normalizeTokenParams(reqBody);
 
   const info = reqlog.describeRequest(reqBody);
   req._logPath = '/v1/chat/completions';
@@ -222,6 +235,7 @@ async function handleAnthropicMessages(req, res) {
   } catch (e) {
     return sendJSON(res, 400, { type: 'error', error: { type: 'invalid_request_error', message: 'Invalid JSON body' } });
   }
+  normalizeTokenParams(anthropicReq);
 
   const info = reqlog.describeRequest(anthropicReq);
   req._logPath = '/v1/messages';
@@ -405,6 +419,7 @@ async function handleGoogleGenerate(req, res, pathModel, isStream) {
   } catch (e) {
     return sendJSON(res, 400, { error: { code: 400, message: 'Invalid JSON body', status: 'INVALID_ARGUMENT' } });
   }
+  normalizeTokenParams(googleReq);
   googleReq.model = pathModel;
 
   const info = reqlog.describeRequest(googleReq, pathModel);
